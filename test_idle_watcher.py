@@ -284,3 +284,104 @@ def test_rescan_branch_does_not_call_brain(monkeypatch):
     assert main.idle_watcher_tick(_ctx(cfg)) == "stale.com"
     assert calls == ["stale.com"]
     assert brain_calls == []
+
+
+def test_tick_brain_refires_after_interval(monkeypatch):
+    """Past brain_suggest_min_interval the brain fires again (guards a
+    never-re-fires regression)."""
+    _brain_setup(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        main, "brain_suggest_call",
+        lambda summary: calls.append(summary) or {"ok": True, "suggestion": "x"})
+    clock = [1000.0]
+    monkeypatch.setattr(main.time, "time", lambda: clock[0])
+    cfg = {"brain_suggest_enabled": True, "brain_suggest_min_interval": 3600}
+    ctx = _ctx(cfg)
+    main.idle_watcher_tick(ctx)          # fires at t=1000
+    clock[0] = 1000.0 + 1800             # within interval
+    main.idle_watcher_tick(ctx)          # skipped
+    clock[0] = 1000.0 + 3600 + 1         # past interval
+    main.idle_watcher_tick(ctx)          # fires again
+    assert len(calls) == 2
+
+
+def test_tick_brain_branch_never_breaks_rescan(monkeypatch):
+    """Guard: a raising summary build must not propagate and skip the re-scan
+    decision — the re-scan branch still runs this same tick."""
+    _base_setup(monkeypatch, max_jobs=2)
+    monkeypatch.setattr(main, "LATEST_BRAIN_SUGGESTION", None)
+    monkeypatch.setattr(main, "LAST_BRAIN_CALL_TS", None)
+    calls = _record_force_rescan(monkeypatch)
+    monkeypatch.setattr(main, "max_completed_at_by_domain", lambda: {"stale.com": OLD_TS})
+    monkeypatch.setattr(main, "build_brain_summary",
+                        lambda t, n: (_ for _ in ()).throw(RuntimeError("boom")))
+    cfg = {"idle_rescan_enabled": True, "idle_confirm_polls": 1,
+           "brain_suggest_enabled": True, "brain_suggest_min_interval": 0}
+    # Must not raise, and the re-scan branch must still fire.
+    assert main.idle_watcher_tick(_ctx(cfg)) == "stale.com"
+    assert calls == ["stale.com"]
+
+
+# ---------------- Task 8: watcher thread runs when EITHER branch is on ----------------
+
+
+def test_worker_loop_does_not_park_when_only_brain_enabled(monkeypatch):
+    """The loop must reach idle_watcher_tick when only the brain flag is on."""
+    monkeypatch.setattr(main, "IDLE_RESCAN_ENABLED", False)
+    monkeypatch.setattr(main, "BRAIN_SUGGEST_ENABLED", True)
+    monkeypatch.setattr(main, "get_config",
+                        lambda: {"idle_watcher_poll_interval": 1, "idle_rescan_max_per_hour": 2})
+    ticks = []
+    monkeypatch.setattr(main, "idle_watcher_tick", lambda ctx: ticks.append(ctx))
+
+    class _Stop(Exception):
+        pass
+
+    def fake_sleep(_seconds):
+        raise _Stop()
+
+    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    with pytest.raises(_Stop):
+        main.idle_watcher_worker_loop()
+    assert len(ticks) == 1  # reached the tick instead of parking
+
+
+def test_worker_loop_parks_when_both_off(monkeypatch):
+    monkeypatch.setattr(main, "IDLE_RESCAN_ENABLED", False)
+    monkeypatch.setattr(main, "BRAIN_SUGGEST_ENABLED", False)
+    monkeypatch.setattr(main, "get_config", lambda: {"idle_watcher_poll_interval": 1})
+    ticks = []
+    monkeypatch.setattr(main, "idle_watcher_tick", lambda ctx: ticks.append(ctx))
+
+    class _Stop(Exception):
+        pass
+
+    def fake_sleep(_seconds):
+        raise _Stop()
+
+    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    with pytest.raises(_Stop):
+        main.idle_watcher_worker_loop()
+    assert ticks == []  # parked before the tick
+
+
+def test_apply_limits_starts_watcher_when_only_brain_enabled(monkeypatch):
+    """Startup must launch the watcher thread when only the brain flag is on."""
+    # Preserve globals apply_concurrency_limits mutates so they restore.
+    for g in ["IDLE_RESCAN_ENABLED", "BRAIN_SUGGEST_ENABLED", "MAX_RUNNING_JOBS",
+              "GLOBAL_RATE_LIMIT_DELAY", "DYNAMIC_MODE_ENABLED", "AUTO_BACKUP_ENABLED",
+              "AUTO_CLEANUP_ENABLED"]:
+        monkeypatch.setattr(main, g, getattr(main, g))
+    started, stopped = [], []
+    monkeypatch.setattr(main, "start_idle_watcher_worker", lambda: started.append(True))
+    monkeypatch.setattr(main, "stop_idle_watcher_worker", lambda: stopped.append(True))
+    for name in ["start_dynamic_mode_worker", "stop_dynamic_mode_worker",
+                 "start_auto_backup_worker", "stop_auto_backup_worker",
+                 "start_cleanup_worker", "stop_cleanup_worker", "schedule_jobs"]:
+        monkeypatch.setattr(main, name, lambda *a, **k: None)
+
+    main.apply_concurrency_limits({"brain_suggest_enabled": True, "idle_rescan_enabled": False})
+    assert started == [True] and stopped == []
+    assert main.BRAIN_SUGGEST_ENABLED is True
+    assert main.IDLE_RESCAN_ENABLED is False

@@ -379,6 +379,9 @@ class IdleCounter:
 
 # Idle re-scan watcher (Reconvault). All default-off; wired from config.
 IDLE_RESCAN_ENABLED = False
+# Brain cadence enabled flag — independent of IDLE_RESCAN_ENABLED. The watcher
+# thread runs when EITHER is on; the tick gates each branch on its own flag.
+BRAIN_SUGGEST_ENABLED = False
 IDLE_WATCHER_LOCK = threading.Lock()
 IDLE_WATCHER_THREAD: Optional[threading.Thread] = None
 IDLE_WATCHER_DEFAULT_POLL_INTERVAL = 120  # seconds between decision ticks
@@ -1719,8 +1722,8 @@ def apply_concurrency_limits(cfg: Dict[str, Any]) -> None:
     global DYNAMIC_MODE_BASE_JOBS, DYNAMIC_MODE_MAX_JOBS, DYNAMIC_MODE_CPU_THRESHOLD, DYNAMIC_MODE_MEMORY_THRESHOLD
     global AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL, AUTO_BACKUP_MAX_COUNT
     global AUTO_CLEANUP_ENABLED, CLEANUP_SCAN_RESULTS_DAYS, CLEANUP_TEMP_FILES_HOURS, CLEANUP_INTERVAL
-    global IDLE_RESCAN_ENABLED
-    
+    global IDLE_RESCAN_ENABLED, BRAIN_SUGGEST_ENABLED
+
     # Apply dynamic mode settings
     try:
         DYNAMIC_MODE_ENABLED = bool(cfg.get("dynamic_mode_enabled", False))
@@ -1775,9 +1778,12 @@ def apply_concurrency_limits(cfg: Dict[str, Any]) -> None:
     else:
         stop_cleanup_worker()
 
-    # Start or stop the idle re-scan watcher based on config (default-off)
+    # Start or stop the idle watcher based on config (both branches default-off).
+    # The brain branch is independent of re-scan, so the thread must run when
+    # EITHER flag is on and park only when BOTH are off.
     IDLE_RESCAN_ENABLED = bool_from_value(cfg.get("idle_rescan_enabled", False))
-    if IDLE_RESCAN_ENABLED:
+    BRAIN_SUGGEST_ENABLED = bool_from_value(cfg.get("brain_suggest_enabled", False))
+    if IDLE_RESCAN_ENABLED or BRAIN_SUGGEST_ENABLED:
         start_idle_watcher_worker()
     else:
         stop_idle_watcher_worker()
@@ -2806,12 +2812,19 @@ def _idle_watcher_brain_branch(ctx: "IdleWatcherContext", now_dt: datetime) -> O
     # Record the attempt before calling, so a slow/failed call never re-fires early.
     LAST_BRAIN_CALL_TS = now_ts
 
-    targets = [{"host": host, "completed_at": ts}
-               for host, ts in max_completed_at_by_domain().items()]
-    suggestion = brain_suggest_call(build_brain_summary(targets, now_dt))
-    if suggestion is None:
+    # Guard the whole body: a raising summary build (DB hiccup, bad row) must not
+    # propagate out of idle_watcher_tick and skip the re-scan decision this tick.
+    # brain_suggest_call itself already never raises.
+    try:
+        targets = [{"host": host, "completed_at": ts}
+                   for host, ts in max_completed_at_by_domain().items()]
+        suggestion = brain_suggest_call(build_brain_summary(targets, now_dt))
+        if suggestion is None:
+            return None
+        return store_brain_suggestion(suggestion, now_dt, targets)
+    except Exception as exc:
+        log(f"brain: branch failed ({type(exc).__name__})")
         return None
-    return store_brain_suggestion(suggestion, now_dt, targets)
 
 
 def store_brain_suggestion(suggestion: dict, when: datetime,
@@ -2860,7 +2873,10 @@ def idle_watcher_worker_loop() -> None:
             except (TypeError, ValueError):
                 poll_interval = IDLE_WATCHER_DEFAULT_POLL_INTERVAL
 
-            if not IDLE_RESCAN_ENABLED:
+            # Park only when BOTH branches are off. The tick gates the re-scan
+            # branch on idle_rescan_enabled itself, so running it with re-scan
+            # off is safe — that branch no-ops and only the brain branch acts.
+            if not IDLE_RESCAN_ENABLED and not BRAIN_SUGGEST_ENABLED:
                 time.sleep(poll_interval)
                 continue
 
@@ -2894,7 +2910,7 @@ def start_idle_watcher_worker() -> None:
 
 
 def stop_idle_watcher_worker() -> None:
-    """Stop the idle watcher thread; it parks on IDLE_RESCAN_ENABLED meanwhile."""
+    """Stop the idle watcher thread; it parks while both branch flags are off."""
     global IDLE_WATCHER_THREAD
 
     with IDLE_WATCHER_LOCK:
