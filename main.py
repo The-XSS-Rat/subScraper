@@ -20317,6 +20317,11 @@ form.addEventListener('submit', async (e) => {
                 self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
                 return
             
+            # Raw nuclei/nikto output is staff-only; httpx/ffuf stay available to members.
+            if rel_path.startswith(("nuclei_", "nikto_")) and not viewer_can_see_vulns(self._get_current_user()):
+                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
+                return
+            
             requested = (DATA_DIR / rel_path).resolve()
             base = DATA_DIR.resolve()
             try:
@@ -20453,6 +20458,8 @@ form.addEventListener('submit', async (e) => {
             return
         # Database viewer: list all tables with row counts
         if self.path == "/api/db/tables":
+            if not self._require_admin():
+                return
             try:
                 db = get_db()
                 with DB_LOCK:
@@ -20476,6 +20483,8 @@ form.addEventListener('submit', async (e) => {
 
         # Database viewer: fetch rows from a specific table
         if self.path.startswith("/api/db/table/"):
+            if not self._require_admin():
+                return
             parsed = urlparse(self.path)
             table_name = unquote(parsed.path[len("/api/db/table/"):]).strip()
             # Validate table name: only allow safe identifiers (letters, digits, underscore).

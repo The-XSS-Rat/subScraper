@@ -442,3 +442,49 @@ def test_csv_builders_default_include_vulns_and_do_not_mutate():
     assert b"nuclei_findings" not in main.build_targets_csv(state, include_vulns=False)
     assert b"nikto_findings" not in main.export_subdomains_csv(state, {}, include_vulns=False)
     assert state == before
+
+
+# --- Raw doors: DB viewer + raw nuclei/nikto result files -------------------
+
+def _raw_result_files():
+    for name in ("nuclei_x.json", "nikto_x.json", "httpx_x.json"):
+        (main.DATA_DIR / name).write_text('{"ok": true}')
+
+
+def test_db_tables_forbidden_for_member(http):
+    status, _, _ = http.call("/api/db/tables", http.member)
+    assert status == 403
+
+
+def test_db_tables_ok_for_admin(http):
+    status, body, _ = http.call("/api/db/tables", http.admin)
+    assert status == 200 and body.get("success") is True
+
+
+def test_db_table_rows_forbidden_for_member(http):
+    status, _, _ = http.call("/api/db/table/users", http.member)
+    assert status == 403
+
+
+def test_results_nuclei_forbidden_for_member(http):
+    _raw_result_files()
+    status, _, _ = http.call("/results/nuclei_x.json", http.member)
+    assert status == 403
+
+
+def test_results_nuclei_ok_for_admin(http):
+    _raw_result_files()
+    status, _, _ = http.call("/results/nuclei_x.json", http.admin)
+    assert status == 200
+
+
+def test_results_nikto_forbidden_for_member(http):
+    _raw_result_files()
+    status, _, _ = http.call("/results/nikto_x.json", http.member)
+    assert status == 403
+
+
+def test_results_httpx_ok_for_member(http):
+    _raw_result_files()
+    status, _, _ = http.call("/results/httpx_x.json", http.member)
+    assert status == 200
