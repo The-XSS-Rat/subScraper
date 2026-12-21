@@ -635,3 +635,18 @@ def test_index_html_guards_vuln_panels_with_is_admin():
     # scan-status badges stay unconditional
     assert "<span class=\"badge\">nuclei: ${flags.nuclei_done ? '✅' : '⏳'}</span>" in html
     assert "<span class=\"badge\">nikto: ${flags.nikto_done ? '✅' : '⏳'}</span>" in html
+
+
+def test_index_html_guards_report_detail_vuln_ui():
+    html = main.INDEX_HTML
+    assert "${currentUserIsAdmin ? nucleiHtml : ''}" in html
+    assert "${currentUserIsAdmin ? niktoHtml : ''}" in html
+    assert "${currentUserIsAdmin ? severityFlag : ''}" in html
+    assert "${currentUserIsAdmin ? `<span>Findings <span class=\"stat\">" in html
+    assert "${currentUserIsAdmin ? `\n        <div>\n          <label" in html  # severity filter
+    assert "${currentUserIsAdmin ? `<label" in html  # has-findings filter
+    for lab, var in (("Max severity (Overall)", "maxSeverityFlag"),
+                     ("Highest Nuclei", "maxNucleiSeverityFlag"),
+                     ("Highest Nikto", "maxNiktoSeverityFlag")):
+        i = html.index(f'<div class="label">{lab}</div>')
+        assert html[:i].rstrip().endswith("${currentUserIsAdmin ? `<div class=\"report-stat\">")

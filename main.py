@@ -12916,8 +12916,8 @@ function buildDetailHtml(domain, sub, info, history) {
     ${httpHtml}
     ${screenshotHtml}
     ${urlsHtml}
-    ${nucleiHtml}
-    ${niktoHtml}
+    ${currentUserIsAdmin ? nucleiHtml : ''}
+    ${currentUserIsAdmin ? niktoHtml : ''}
     ${timelineHtml}
   `;
 }
@@ -13237,7 +13237,7 @@ function renderReports(targets) {
     }
     
     // Severity filter
-    if (filters.maxSeverity !== 'all') {
+    if (currentUserIsAdmin && filters.maxSeverity !== 'all') {
       const stats = computeReportStats(info || {});
       const severity = stats.maxSeverity || 'NONE';
       const severityLevels = ['NONE', 'INFO', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
@@ -13247,7 +13247,7 @@ function renderReports(targets) {
     }
     
     // Has findings filter
-    if (filters.hasFindings) {
+    if (currentUserIsAdmin && filters.hasFindings) {
       const stats = computeReportStats(info || {});
       if (stats.nuclei === 0 && stats.nikto === 0) return false;
     }
@@ -13300,12 +13300,12 @@ function renderReports(targets) {
       <div class="report-nav-card" data-report-domain="${escapeHtml(domain)}">
         <div class="domain-row">
           <div class="domain">${escapeHtml(domain)}</div>
-          ${severityFlag}
+          ${currentUserIsAdmin ? severityFlag : ''}
         </div>
         <div class="meta">
           <span>Subs <span class="stat">${stats.subdomains}</span></span>
           <span>HTTP <span class="stat">${stats.http}</span></span>
-          <span>Findings <span class="stat">${stats.nuclei + stats.nikto}</span></span>
+          ${currentUserIsAdmin ? `<span>Findings <span class="stat">${stats.nuclei + stats.nikto}</span></span>` : ''}
         </div>
         ${badge}
         ${completedAtText}
@@ -13329,6 +13329,7 @@ function renderReports(targets) {
             <option value="complete" ${filters.status === 'complete' ? 'selected' : ''}>Complete</option>
           </select>
         </div>
+        ${currentUserIsAdmin ? `
         <div>
           <label style="font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px;">Min Severity</label>
           <select id="report-severity-filter" style="width: 100%; padding: 8px; border-radius: 8px; border: 1px solid #1f2937; background: #0b152c; color: var(--text);">
@@ -13340,11 +13341,12 @@ function renderReports(targets) {
             <option value="CRITICAL" ${filters.maxSeverity === 'CRITICAL' ? 'selected' : ''}>Critical</option>
           </select>
         </div>
+        ` : ''}
         <div style="display: flex; flex-direction: column; gap: 8px; justify-content: center;">
-          <label style="font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
+          ${currentUserIsAdmin ? `<label style="font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="report-has-findings" ${filters.hasFindings ? 'checked' : ''}>
             Has Findings
-          </label>
+          </label>` : ''}
           <label style="font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="report-has-screenshots" ${filters.hasScreenshots ? 'checked' : ''}>
             Has Screenshots
@@ -13764,18 +13766,18 @@ async function renderReportDetail(domain) {
         <div class="label">Screenshots</div>
         <div class="value">${stats.screenshots}</div>
       </div>
-      <div class="report-stat">
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Max severity (Overall)</div>
         <div class="value">${maxSeverityFlag}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Highest Nuclei</div>
         <div class="value">${maxNucleiSeverityFlag}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Highest Nikto</div>
         <div class="value">${maxNiktoSeverityFlag}</div>
-      </div>
+      </div>` : ''}
     </div>
     <div class="report-stats-grid">
       <div class="report-stat">
