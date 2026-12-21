@@ -10466,6 +10466,16 @@ async function loadUserInfo() {
           userMgmtTab.style.display = 'block';
         }
       }
+      // /api/state may have rendered before this resolved (flag was false): force
+      // the next fetch past the 304 short-circuit and repaint admin-only columns now.
+      if (currentUserIsAdmin) {
+        lastStateETag = null;
+        if (latestTargetsData && Object.keys(latestTargetsData).length) {
+          renderOverviewTargets(latestTargetsData);
+          renderTargets(latestTargetsData);
+          renderReports(latestTargetsData);
+        }
+      }
     }
   } catch (err) {
     console.error('Failed to load user info:', err);
