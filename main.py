@@ -65,6 +65,8 @@ CONFIG_FILE = DATA_DIR / "config.json"
 HISTORY_DIR = DATA_DIR / "history"
 SCREENSHOTS_DIR = DATA_DIR / "screenshots"
 MONITORS_FILE = DATA_DIR / "monitors.json"
+RESCAN_CHANGES_FILE = DATA_DIR / "rescan_changes.json"
+MAX_RESCAN_CHANGES = 100
 BACKUPS_DIR = DATA_DIR / "backups"
 COMPLETED_JOBS_FILE = DATA_DIR / "completed_jobs.json"
 ACTIVE_JOBS_FILE = DATA_DIR / "active_jobs.json"
@@ -4069,6 +4071,79 @@ def force_rescan(domain: str) -> Tuple[bool, str]:
     if skip_nikto is None:
         skip_nikto = bool(get_config().get("skip_nikto_by_default", False))
     return start_pipeline_job(normalized, None, bool(skip_nikto), None)
+
+
+def snapshot_target(domain: str) -> Dict[str, Any]:
+    """Compact snapshot of a target's current results, for before/after diffing."""
+    target = (load_state((domain or "").strip().lower()).get("targets") or {}).get(
+        (domain or "").strip().lower()) or {}
+    subs: Dict[str, Dict[str, Any]] = {}
+    nuclei_count = 0
+    for name, info in (target.get("subdomains") or {}).items():
+        info = info if isinstance(info, dict) else {}
+        httpx = info.get("httpx") or {}
+        subs[name] = {"status_code": httpx.get("status_code"), "title": httpx.get("title")}
+        nuclei = info.get("nuclei")
+        nuclei_count += len(nuclei) if isinstance(nuclei, list) else 0
+    takeover = target.get("takeover")
+    cors = target.get("cors")
+    return {
+        "subdomains": subs,
+        "takeover": [f for f in ((takeover or {}).get("findings") or []) if isinstance(f, dict)]
+        if isinstance(takeover, dict) else [],
+        "nuclei_count": nuclei_count,
+        "cors": [f for f in ((cors or {}).get("findings") or []) if isinstance(f, dict)]
+        if isinstance(cors, dict) else [],
+    }
+
+
+def diff_snapshots(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
+    """Pure comparison of two snapshot_target() results."""
+    b_subs = before.get("subdomains") or {}
+    a_subs = after.get("subdomains") or {}
+    status_changes = []
+    for host in sorted(set(b_subs) & set(a_subs)):
+        old = (b_subs[host] or {}).get("status_code")
+        new = (a_subs[host] or {}).get("status_code")
+        if old != new:
+            status_changes.append({"host": host, "from": old, "to": new})
+    seen = {f.get("host") for f in before.get("takeover") or []}
+    return {
+        "subdomains_added": sorted(set(a_subs) - set(b_subs)),
+        "subdomains_removed": sorted(set(b_subs) - set(a_subs)),
+        "status_changes": status_changes,
+        "new_takeovers": [f for f in after.get("takeover") or [] if f.get("host") not in seen],
+        "nuclei_delta": int(after.get("nuclei_count") or 0) - int(before.get("nuclei_count") or 0),
+    }
+
+
+_RESCAN_CHANGES_LOCK = threading.Lock()
+
+
+def load_rescan_changes() -> List[Dict[str, Any]]:
+    try:
+        with open(RESCAN_CHANGES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def save_rescan_changes(changes: List[Dict[str, Any]]) -> None:
+    atomic_write_json(RESCAN_CHANGES_FILE, changes[-MAX_RESCAN_CHANGES:])
+
+
+def record_rescan_change(domain: str, change: Dict[str, Any], when: datetime) -> None:
+    """Append a re-scan diff to the store, keeping the most recent entries."""
+    with _RESCAN_CHANGES_LOCK:
+        changes = load_rescan_changes()
+        changes.append({"domain": domain, "change": change, "when": when.isoformat()})
+        save_rescan_changes(changes)
+
+
+def recent_rescan_changes(limit: int = 20) -> List[Dict[str, Any]]:
+    """Most recent first."""
+    return list(reversed(load_rescan_changes()))[:max(0, limit)]
 
 
 class RescanRateLimiter:
