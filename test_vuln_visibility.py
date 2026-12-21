@@ -512,3 +512,104 @@ def test_results_prefix_traversal_bypass_blocked_for_member(http, path):
     status, body = _bypass_status(http, path)
     assert status in (403, 404)
     assert "SECRET" not in body
+
+
+# ---------------------------------------------------------------------------
+# Agent API: member sessions must not see nuclei/nikto (api keys and admins do)
+# ---------------------------------------------------------------------------
+
+_AGENT_DOMAIN = "agentvis.example.com"
+_AGENT_PROGRAM = "agentvis"
+
+
+@pytest.fixture(scope="module")
+def agent_program(http):
+    status, _, _ = _agent_post(http, "/api/agent/programs", {
+        "id": _AGENT_PROGRAM, "name": "AgentVis", "platform": "hackerone",
+        "in_scope": ["*." + _AGENT_DOMAIN],
+    })
+    assert status in (200, 201)
+    state = main.load_state()
+    main.add_subdomains_to_state(state, _AGENT_DOMAIN, ["www." + _AGENT_DOMAIN], "test")
+    target = main.ensure_target_state(state, _AGENT_DOMAIN)
+    sub = target["subdomains"]["www." + _AGENT_DOMAIN]
+    sub["httpx"] = {"url": "https://www." + _AGENT_DOMAIN, "status_code": 200, "title": "Home"}
+    sub["nuclei"] = [{"template_id": "t1", "severity": "high"}, {"template_id": "t2", "severity": "low"}]
+    sub["nikto"] = [{"msg": "indexing", "severity": "medium"}]
+    target["endpoints"] = ["https://www." + _AGENT_DOMAIN + "/a"]
+    target["js_scan"] = {"secrets": [{"type": "aws_key", "match": "AKIA***"}],
+                         "params": [], "endpoints": [], "files": [], "summary": {}}
+    main.save_state(state)
+    try:
+        main.invalidate_state_cache()
+    except Exception:
+        pass
+    return _AGENT_PROGRAM
+
+
+def _agent_post(http, path, body):
+    req = urllib.request.Request(http.base + path, data=json.dumps(body).encode(), method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Cookie", f"session_token={http.admin}")
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, json.loads(resp.read() or b"{}"), resp.headers
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}, exc.headers
+
+
+def test_agent_session_scopes_exclude_findings_read():
+    assert "findings:read" not in main.AGENT_SESSION_SCOPES
+    assert "findings:read" in main.AGENT_API_SCOPES
+
+
+@pytest.mark.parametrize("sub", ["findings", "surface"])
+def test_agent_findings_endpoint_forbidden_for_member_session(http, agent_program, sub):
+    path = f"/api/agent/programs/{agent_program}/{sub}"
+    assert http.call(path, http.member)[0] == 403
+    assert http.call(path, http.admin)[0] == 200
+
+
+def test_agent_assets_member_session_hides_findings(http, agent_program):
+    path = f"/api/agent/programs/{agent_program}/assets"
+    _, member, _ = http.call(path, http.member)
+    assert member["assets"]
+    for rec in member["assets"]:
+        assert rec["findings"] == {"nuclei": 0, "nikto": 0}
+        assert sum(rec["severity_counts"].values()) == 0
+    _, admin, _ = http.call(path, http.admin)
+    rec = admin["assets"][0]
+    assert rec["findings"] == {"nuclei": 2, "nikto": 1}
+    assert sum(rec["severity_counts"].values()) == 3
+
+
+def test_agent_assets_with_findings_filter_ignored_for_member(http, agent_program):
+    path = f"/api/agent/programs/{agent_program}/assets?with_findings=true"
+    _, member, _ = http.call(path, http.member)
+    assert [a["host"] for a in member["assets"]] == ["www." + _AGENT_DOMAIN]
+
+
+def test_agent_status_member_session_hides_vuln_counts(http, agent_program):
+    path = f"/api/agent/programs/{agent_program}/status"
+    _, member, _ = http.call(path, http.member)
+    assert sum(member["severity_totals"].values()) == 0
+    tgt = member["targets"][0]
+    assert tgt["counts"]["findings"] == 0
+    assert tgt["counts"]["js_secrets"] == 1
+    assert member["totals"]["findings"] == 1  # js-secret only
+    _, admin, _ = http.call(path, http.admin)
+    assert admin["targets"][0]["counts"]["findings"] == 3
+    assert admin["totals"]["findings"] == 4
+    assert sum(admin["severity_totals"].values()) == 3
+
+
+def test_agent_endpoints_still_open_to_member(http, agent_program):
+    status, body, _ = http.call(f"/api/agent/programs/{agent_program}/endpoints", http.member)
+    assert status == 200 and body["endpoints"]
+
+
+def test_agent_principal_can_see_vulns_predicate():
+    assert main.agent_principal_can_see_vulns({"type": "api_key"}) is True
+    assert main.agent_principal_can_see_vulns({"type": "session", "is_admin": True}) is True
+    assert main.agent_principal_can_see_vulns({"type": "session", "is_admin": False}) is False
+    assert main.agent_principal_can_see_vulns(None) is False

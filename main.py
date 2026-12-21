@@ -18405,8 +18405,15 @@ AGENT_API_SCOPES: List[str] = [
 
 # Scopes a non-admin UI session implicitly carries (admins get everything).
 AGENT_SESSION_SCOPES: List[str] = [
-    "programs:read", "programs:write", "scan:run", "assets:read", "findings:read",
+    "programs:read", "programs:write", "scan:run", "assets:read",
 ]
+
+
+def agent_principal_can_see_vulns(principal: Optional[Dict[str, Any]]) -> bool:
+    """API keys (the machine interface) and admin sessions see nuclei/nikto; member sessions do not."""
+    if not principal:
+        return False
+    return principal.get("type") == "api_key" or bool(principal.get("is_admin"))
 
 AGENT_KEY_PREFIX = "rcc"
 SEVERITY_ORDER = ["critical", "high", "medium", "low", "info", "unknown"]
@@ -19044,7 +19051,7 @@ def _program_targets_from_state(program: Dict[str, Any], state: Dict[str, Any]) 
     return {root: targets[root] for root in roots if root in targets}
 
 
-def program_status(program: Dict[str, Any]) -> Dict[str, Any]:
+def program_status(program: Dict[str, Any], include_vulns: bool = True) -> Dict[str, Any]:
     """Per-root pipeline progress plus aggregate coverage for the whole program."""
     state = load_state()
     roots = program_root_targets(program)
@@ -19073,6 +19080,8 @@ def program_status(program: Dict[str, Any]) -> Dict[str, Any]:
         findings = 0
         for entry in subs.values():
             if not isinstance(entry, dict):
+                continue
+            if not include_vulns:
                 continue
             for finding in (entry.get("nuclei") or []):
                 severity_totals[_normalize_severity(finding.get("severity"))] += 1
@@ -19137,7 +19146,8 @@ def _paginate(items: List[Any], page: int, per_page: int) -> Tuple[List[Any], Di
     }
 
 
-def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> List[Dict[str, Any]]:
+def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any],
+                           include_vulns: bool = True) -> List[Dict[str, Any]]:
     """
     Flatten every discovered host for a program into agent-friendly records.
     Out-of-scope hosts are excluded unless explicitly requested.
@@ -19149,7 +19159,7 @@ def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> 
     include_out = bool_from_value(filters.get("include_out_of_scope"), False)
     live_only = bool_from_value(filters.get("live_only"), False)
     interesting_only = bool_from_value(filters.get("interesting_only"), False)
-    with_findings = bool_from_value(filters.get("with_findings"), False)
+    with_findings = include_vulns and bool_from_value(filters.get("with_findings"), False)
     search = str(filters.get("search") or "").strip().lower()
     status_filter = str(filters.get("status_code") or "").strip()
 
@@ -19162,8 +19172,8 @@ def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> 
             if not verdict["in_scope"] and not include_out:
                 continue
             httpx = entry.get("httpx") or {}
-            nuclei = entry.get("nuclei") or []
-            nikto = entry.get("nikto") or []
+            nuclei = (entry.get("nuclei") or []) if include_vulns else []
+            nikto = (entry.get("nikto") or []) if include_vulns else []
             record = {
                 "host": host,
                 "root": root,
@@ -19198,9 +19208,10 @@ def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> 
     return assets
 
 
-def program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> Dict[str, Any]:
+def program_assets(program: Dict[str, Any], filters: Dict[str, Any],
+                   include_vulns: bool = True) -> Dict[str, Any]:
     """Paginated view over collect_program_assets()."""
-    assets = collect_program_assets(program, filters)
+    assets = collect_program_assets(program, filters, include_vulns=include_vulns)
     try:
         page = max(1, int(filters.get("page") or 1))
     except (TypeError, ValueError):
@@ -19799,8 +19810,10 @@ form.addEventListener('submit', async (e) => {
             elif sub[:1] in (["findings"], ["surface"]):
                 scope_needed = "findings:read"
 
-            if not self._agent_authorize(scope_needed, program_id=program_id):
+            principal = self._agent_authorize(scope_needed, program_id=program_id)
+            if not principal:
                 return
+            include_vulns = agent_principal_can_see_vulns(principal)
             program = self._agent_program_or_404(program_id)
             if not program:
                 return
@@ -19820,10 +19833,10 @@ form.addEventListener('submit', async (e) => {
                 })
                 return
             if sub == ["status"]:
-                self._send_json({"success": True, **program_status(program)})
+                self._send_json({"success": True, **program_status(program, include_vulns=include_vulns)})
                 return
             if sub == ["assets"]:
-                self._send_json({"success": True, **program_assets(program, params)})
+                self._send_json({"success": True, **program_assets(program, params, include_vulns=include_vulns)})
                 return
             if sub == ["endpoints"]:
                 self._send_json({"success": True, **program_endpoints(program, params)})
