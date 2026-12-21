@@ -15912,10 +15912,13 @@ def snapshot_workers() -> Dict[str, Any]:
     }
 
 
-def build_targets_csv(state: Dict[str, Any]) -> bytes:
+def build_targets_csv(state: Dict[str, Any], include_vulns: bool = True) -> bytes:
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["domain", "subdomains", "http_entries", "nuclei_findings", "nikto_findings", "screenshots"])
+    if include_vulns:
+        writer.writerow(["domain", "subdomains", "http_entries", "nuclei_findings", "nikto_findings", "screenshots"])
+    else:
+        writer.writerow(["domain", "subdomains", "http_entries", "screenshots"])
     targets = state.get("targets", {})
     for domain, info in sorted(targets.items()):
         subs = info.get("subdomains", {})
@@ -15924,7 +15927,10 @@ def build_targets_csv(state: Dict[str, Any]) -> bytes:
         nuclei_count = sum(len(data.get("nuclei") or []) for data in subs.values())
         nikto_count = sum(len(data.get("nikto") or []) for data in subs.values())
         screenshot_count = sum(1 for data in subs.values() if data.get("screenshot"))
-        writer.writerow([domain, len(sub_keys), http_count, nuclei_count, nikto_count, screenshot_count])
+        if include_vulns:
+            writer.writerow([domain, len(sub_keys), http_count, nuclei_count, nikto_count, screenshot_count])
+        else:
+            writer.writerow([domain, len(sub_keys), http_count, screenshot_count])
     return output.getvalue().encode("utf-8")
 
 
@@ -16050,14 +16056,17 @@ def export_subdomains_txt(state: Dict[str, Any], filters: Dict[str, Any]) -> byt
     return "\n".join(unique_subdomains).encode("utf-8")
 
 
-def export_subdomains_csv(state: Dict[str, Any], filters: Dict[str, Any]) -> bytes:
+def export_subdomains_csv(state: Dict[str, Any], filters: Dict[str, Any], include_vulns: bool = True) -> bytes:
     """Export subdomains as CSV with details, respecting filters."""
     filtered_domains = filter_domains_by_criteria(state, filters)
     targets = state.get("targets", {})
     
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["subdomain", "parent_domain", "status_code", "title", "server", "has_screenshot", "nuclei_findings", "nikto_findings", "sources"])
+    if include_vulns:
+        writer.writerow(["subdomain", "parent_domain", "status_code", "title", "server", "has_screenshot", "nuclei_findings", "nikto_findings", "sources"])
+    else:
+        writer.writerow(["subdomain", "parent_domain", "status_code", "title", "server", "has_screenshot", "sources"])
     
     for domain in sorted(filtered_domains):
         info = targets.get(domain, {})
@@ -16076,7 +16085,10 @@ def export_subdomains_csv(state: Dict[str, Any], filters: Dict[str, Any]) -> byt
             nikto_count = len(sub_data.get("nikto", []))
             sources = ", ".join(sub_data.get("sources", []))
             
-            writer.writerow([subdomain, domain, status_code, title, server, has_screenshot, nuclei_count, nikto_count, sources])
+            if include_vulns:
+                writer.writerow([subdomain, domain, status_code, title, server, has_screenshot, nuclei_count, nikto_count, sources])
+            else:
+                writer.writerow([subdomain, domain, status_code, title, server, has_screenshot, sources])
     
     return output.getvalue().encode("utf-8")
 
@@ -20379,7 +20391,10 @@ form.addEventListener('submit', async (e) => {
             self._send_json({"domain": domain, "events": events})
             return
         if self.path == "/api/export/state":
-            data = json.dumps(public_state(load_state()), indent=2).encode("utf-8")
+            export_payload = public_state(load_state())
+            if not viewer_can_see_vulns(self._get_current_user()):
+                export_payload = strip_state_payload_vulns(export_payload)
+            data = json.dumps(export_payload, indent=2).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -20388,7 +20403,7 @@ form.addEventListener('submit', async (e) => {
             self.wfile.write(data)
             return
         if self.path == "/api/export/csv":
-            data = build_targets_csv(load_state())
+            data = build_targets_csv(load_state(), include_vulns=viewer_can_see_vulns(self._get_current_user()))
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/csv")
             self.send_header("Content-Length", str(len(data)))
@@ -20419,7 +20434,10 @@ form.addEventListener('submit', async (e) => {
                 content_type = "text/plain"
                 filename = "subdomains.txt"
             elif self.path.startswith("/api/export/subdomains/csv"):
-                data = export_subdomains_csv(load_state(), filters)
+                data = export_subdomains_csv(
+                    load_state(), filters,
+                    include_vulns=viewer_can_see_vulns(self._get_current_user()),
+                )
                 content_type = "text/csv"
                 filename = "subdomains.csv"
             else:

@@ -214,7 +214,14 @@ def http():
             body = {}
         return status, body, hdrs
 
-    yield type("Client", (), {"call": staticmethod(call), "admin": admin, "member": member})
+    def raw(path, cookie):
+        req = urllib.request.Request(base + path, method="GET")
+        req.add_header("Cookie", f"session_token={cookie}")
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, resp.read().decode("utf-8")
+
+    yield type("Client", (), {"call": staticmethod(call), "raw": staticmethod(raw),
+                              "admin": admin, "member": member})
 
     server.shutdown()
     with main.JOB_LOCK:
@@ -378,3 +385,60 @@ def test_strip_state_payload_strips_job_logs_without_mutating():
     out = main.strip_state_payload_vulns(payload)
     assert out["running_jobs"][0]["logs"] == [{"source": "httpx", "text": "y"}]
     assert len(payload["running_jobs"][0]["logs"]) == 2
+
+
+def test_export_state_member_has_no_findings(http):
+    _, text = http.raw("/api/export/state", http.member)
+    sub = _state_sub(json.loads(text))
+    assert "nuclei" not in sub and "nikto" not in sub
+    assert sub["httpx"]["status_code"] == 200
+    _, admin_text = http.raw("/api/export/state", http.admin)
+    admin_sub = _state_sub(json.loads(admin_text))
+    assert admin_sub["nuclei"] and admin_sub["nikto"]
+
+
+def _csv_header(text):
+    return text.splitlines()[0].split(",")
+
+
+def test_export_csv_member_omits_finding_columns(http):
+    _, member_text = http.raw("/api/export/csv", http.member)
+    header = _csv_header(member_text)
+    assert "nuclei_findings" not in header and "nikto_findings" not in header
+    assert header == ["domain", "subdomains", "http_entries", "screenshots"]
+    assert member_text.splitlines()[1].split(",")[0] == _DOMAIN
+    _, admin_text = http.raw("/api/export/csv", http.admin)
+    admin_header = _csv_header(admin_text)
+    assert "nuclei_findings" in admin_header and "nikto_findings" in admin_header
+
+
+def test_export_subdomains_csv_member_omits_finding_columns(http):
+    _, member_text = http.raw("/api/export/subdomains/csv", http.member)
+    header = _csv_header(member_text)
+    assert "nuclei_findings" not in header and "nikto_findings" not in header
+    assert header == ["subdomain", "parent_domain", "status_code", "title",
+                      "server", "has_screenshot", "sources"]
+    assert member_text.splitlines()[1].split(",")[0] == _SUB
+    _, admin_text = http.raw("/api/export/subdomains/csv", http.admin)
+    admin_header = _csv_header(admin_text)
+    assert "nuclei_findings" in admin_header and "nikto_findings" in admin_header
+
+
+def test_export_subdomains_txt_identical_for_member_and_admin(http):
+    _, member_text = http.raw("/api/export/subdomains/txt", http.member)
+    _, admin_text = http.raw("/api/export/subdomains/txt", http.admin)
+    assert member_text == admin_text
+    assert _SUB in member_text
+
+
+def test_csv_builders_default_include_vulns_and_do_not_mutate():
+    import copy
+    state = {"targets": {_DOMAIN: {"subdomains": {_SUB: {
+        "httpx": {"status_code": 200}, "nuclei": [{"severity": "high"}],
+        "nikto": [{"msg": "x"}], "sources": ["test"]}}}}}
+    before = copy.deepcopy(state)
+    assert b"nuclei_findings" in main.build_targets_csv(state)
+    assert b"nuclei_findings" in main.export_subdomains_csv(state, {})
+    assert b"nuclei_findings" not in main.build_targets_csv(state, include_vulns=False)
+    assert b"nikto_findings" not in main.export_subdomains_csv(state, {}, include_vulns=False)
+    assert state == before
