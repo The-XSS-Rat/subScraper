@@ -376,6 +376,15 @@ class IdleCounter:
         self.count = self.count + 1 if idle else 0
         return self.count
 
+
+# Idle re-scan watcher (Reconvault). All default-off; wired from config.
+IDLE_RESCAN_ENABLED = False
+IDLE_WATCHER_LOCK = threading.Lock()
+IDLE_WATCHER_THREAD: Optional[threading.Thread] = None
+IDLE_WATCHER_DEFAULT_POLL_INTERVAL = 120  # seconds between decision ticks
+# domain -> before-snapshot; a re-scan in flight whose diff is reconciled by polling.
+PENDING_RESCANS: Dict[str, Dict[str, Any]] = {}
+
 PIPELINE_STEPS = ["amass", "subfinder", "assetfinder", "findomain", "sublist3r", "crtsh", "github-subdomains", "dnsx", "httpx", "screenshots", "nuclei", "jsscan", "takeover", "cors", "nikto"]
 
 # Global rate limiter
@@ -1703,6 +1712,7 @@ def apply_concurrency_limits(cfg: Dict[str, Any]) -> None:
     global DYNAMIC_MODE_BASE_JOBS, DYNAMIC_MODE_MAX_JOBS, DYNAMIC_MODE_CPU_THRESHOLD, DYNAMIC_MODE_MEMORY_THRESHOLD
     global AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL, AUTO_BACKUP_MAX_COUNT
     global AUTO_CLEANUP_ENABLED, CLEANUP_SCAN_RESULTS_DAYS, CLEANUP_TEMP_FILES_HOURS, CLEANUP_INTERVAL
+    global IDLE_RESCAN_ENABLED
     
     # Apply dynamic mode settings
     try:
@@ -1757,7 +1767,14 @@ def apply_concurrency_limits(cfg: Dict[str, Any]) -> None:
         start_cleanup_worker()
     else:
         stop_cleanup_worker()
-    
+
+    # Start or stop the idle re-scan watcher based on config (default-off)
+    IDLE_RESCAN_ENABLED = bool_from_value(cfg.get("idle_rescan_enabled", False))
+    if IDLE_RESCAN_ENABLED:
+        start_idle_watcher_worker()
+    else:
+        stop_idle_watcher_worker()
+
     try:
         MAX_RUNNING_JOBS = max(1, int(cfg.get("max_running_jobs", 1)))
     except (TypeError, ValueError):
@@ -1887,6 +1904,12 @@ def default_config() -> Dict[str, Any]:
         "cleanup_scan_results_days": 30,
         "cleanup_temp_files_hours": 24,
         "cleanup_interval": 3600,
+        # Idle re-scan watcher (Reconvault) — default-off.
+        "idle_rescan_enabled": False,
+        "idle_rescan_freshness_days": 7,
+        "idle_watcher_poll_interval": 120,
+        "idle_confirm_polls": 3,
+        "idle_rescan_max_per_hour": 2,
         "screenshots_per_page": 20,
         "setup_completed": False,
     }
@@ -2662,6 +2685,146 @@ def get_dynamic_mode_status() -> Dict[str, Any]:
             "memory_threshold": DYNAMIC_MODE_MEMORY_THRESHOLD,
             "worker_active": DYNAMIC_MODE_THREAD and DYNAMIC_MODE_THREAD.is_alive() if DYNAMIC_MODE_THREAD else False,
         }
+
+
+# ================== IDLE RE-SCAN WATCHER ==================
+
+
+class IdleWatcherContext:
+    """Injected dependencies for one idle_watcher_tick, so the decision cycle is
+    deterministically testable without real threads, timers, or config files."""
+
+    def __init__(self, config: Dict[str, Any], rate_limiter: "RescanRateLimiter",
+                 idle_counter: "IdleCounter") -> None:
+        self.config = config
+        self.rate_limiter = rate_limiter
+        self.idle_counter = idle_counter
+
+
+def idle_watcher_active_domains() -> set:
+    """Normalised (strip().lower()) domains that are running or queued — the
+    members we must never preempt and must never pick for a re-scan."""
+    with JOB_LOCK:
+        domains = set(RUNNING_JOBS.keys())
+        for entry in JOB_QUEUE:
+            dom = entry.get("domain") if isinstance(entry, dict) else entry
+            if dom:
+                domains.add(dom)
+    return {str(d).strip().lower() for d in domains if d}
+
+
+def idle_watcher_tick(ctx: "IdleWatcherContext") -> Optional[str]:
+    """One decision cycle. Returns the domain it re-scanned, or None.
+
+    Reconciles completed re-scans first, then — only when every gate holds —
+    starts a new one for the stalest target. Idle work must never preempt
+    member work, so a spare slot is mandatory and any member job resets the
+    idle streak (via IdleCounter)."""
+    now_dt = datetime.now(timezone.utc)
+
+    # 1. Reconcile: a pending re-scan no longer running/queued has finished, so
+    #    take its after-snapshot, record the diff, and drop it.
+    active = idle_watcher_active_domains()
+    for domain in list(PENDING_RESCANS):
+        if domain in active:
+            continue
+        before = PENDING_RESCANS.pop(domain)
+        after = snapshot_target(domain)
+        record_rescan_change(domain, diff_snapshots(before, after), now_dt)
+
+    # 2. Decide a new re-scan — every gate must hold.
+    cfg = ctx.config or {}
+    if not bool_from_value(cfg.get("idle_rescan_enabled", False)):
+        return None
+    # Never preempt member work: a re-scan may only use a spare slot.
+    if MAX_RUNNING_JOBS <= 1:
+        return None
+    try:
+        confirm_polls = max(1, int(cfg.get("idle_confirm_polls", 3)))
+    except (TypeError, ValueError):
+        confirm_polls = 3
+    # Observe every eligible poll: a member job seen mid-way resets the streak.
+    if ctx.idle_counter.observe(recon_is_idle()) < confirm_polls:
+        return None
+    # A re-scan is already in flight — let polling reconcile it before another.
+    if PENDING_RESCANS:
+        return None
+    try:
+        freshness_days = max(0, int(cfg.get("idle_rescan_freshness_days", 7)))
+    except (TypeError, ValueError):
+        freshness_days = 7
+    domain = pick_stalest_domain(max_completed_at_by_domain(), active, freshness_days, now_dt)
+    if not domain:
+        return None
+    # Consume a rate-limiter slot only now that a real re-scan will happen, so a
+    # poll that finds nothing stale never burns the hourly budget.
+    if not ctx.rate_limiter.allow(time.time()):
+        return None
+    PENDING_RESCANS[domain] = snapshot_target(domain)
+    force_rescan(domain)
+    return domain
+
+
+def idle_watcher_worker_loop() -> None:
+    """Background worker: poll, tick, sleep. Parks on the disabled flag, exactly
+    like dynamic_mode_worker_loop. One long-lived IdleCounter/RescanRateLimiter
+    survive across ticks so the idle streak and hourly cap persist."""
+    log("Idle watcher worker started.")
+    idle_counter = IdleCounter()
+    rate_limiter: Optional[RescanRateLimiter] = None
+    rate_cap: Optional[int] = None
+
+    while True:
+        poll_interval = IDLE_WATCHER_DEFAULT_POLL_INTERVAL
+        try:
+            cfg = get_config()
+            try:
+                poll_interval = max(1, int(cfg.get("idle_watcher_poll_interval",
+                                                   IDLE_WATCHER_DEFAULT_POLL_INTERVAL)))
+            except (TypeError, ValueError):
+                poll_interval = IDLE_WATCHER_DEFAULT_POLL_INTERVAL
+
+            if not IDLE_RESCAN_ENABLED:
+                time.sleep(poll_interval)
+                continue
+
+            try:
+                cap = max(0, int(cfg.get("idle_rescan_max_per_hour", 2)))
+            except (TypeError, ValueError):
+                cap = 2
+            if rate_limiter is None or cap != rate_cap:
+                rate_limiter = RescanRateLimiter(cap)
+                rate_cap = cap
+
+            idle_watcher_tick(IdleWatcherContext(cfg, rate_limiter, idle_counter))
+        except Exception as exc:
+            log(f"Error in idle watcher worker: {exc}")
+
+        time.sleep(poll_interval)
+
+
+def start_idle_watcher_worker() -> None:
+    """Start the idle watcher thread (idempotent)."""
+    global IDLE_WATCHER_THREAD
+
+    with IDLE_WATCHER_LOCK:
+        if IDLE_WATCHER_THREAD and IDLE_WATCHER_THREAD.is_alive():
+            return
+        thread = threading.Thread(target=idle_watcher_worker_loop, name="idle-watcher", daemon=True)
+        thread.start()
+        IDLE_WATCHER_THREAD = thread
+
+    log("Idle watcher worker initialized.")
+
+
+def stop_idle_watcher_worker() -> None:
+    """Stop the idle watcher thread; it parks on IDLE_RESCAN_ENABLED meanwhile."""
+    global IDLE_WATCHER_THREAD
+
+    with IDLE_WATCHER_LOCK:
+        if IDLE_WATCHER_THREAD and IDLE_WATCHER_THREAD.is_alive():
+            IDLE_WATCHER_THREAD = None
+            log("Idle watcher worker stopped.")
 
 
 # ================== BACKUP & RESTORE SYSTEM ==================
