@@ -2744,7 +2744,9 @@ def idle_watcher_tick(ctx: "IdleWatcherContext") -> Optional[str]:
     for domain in list(PENDING_RESCANS):
         if domain in active:
             continue
-        before = PENDING_RESCANS.pop(domain)
+        before = PENDING_RESCANS.pop(domain, None)
+        if before is None:
+            continue
         after = snapshot_target(domain)
         record_rescan_change(domain, diff_snapshots(before, after), now_dt)
 
@@ -2781,8 +2783,16 @@ def idle_watcher_tick(ctx: "IdleWatcherContext") -> Optional[str]:
     # poll that finds nothing stale never burns the hourly budget.
     if not ctx.rate_limiter.allow(time.time()):
         return None
-    PENDING_RESCANS[domain] = snapshot_target(domain)
-    force_rescan(domain)
+    # Capture the before-snapshot, then enqueue. If the enqueue fails (queue
+    # full, target row vanished), record nothing and refund the slot so a failed
+    # attempt neither leaves a spurious PENDING entry nor burns the hourly cap.
+    before = snapshot_target(domain)
+    ok, msg = force_rescan(domain)
+    if not ok:
+        log(f"idle re-scan: force_rescan({domain}) did not enqueue ({msg})")
+        ctx.rate_limiter.refund()
+        return None
+    PENDING_RESCANS[domain] = before
     return domain
 
 
@@ -2864,6 +2874,14 @@ def idle_watcher_worker_loop() -> None:
     rate_cap: Optional[int] = None
 
     while True:
+        # Self-exit when orphaned: stop/start swaps IDLE_WATCHER_THREAD, and a
+        # daemon loop never otherwise exits. Terminating as soon as we are no
+        # longer the registered thread guarantees only one loop ever ticks, so a
+        # disable->enable toggle can't leave two loops racing the rate limiter,
+        # LAST_BRAIN_CALL_TS, or PENDING_RESCANS.
+        if IDLE_WATCHER_THREAD is not threading.current_thread():
+            return
+
         poll_interval = IDLE_WATCHER_DEFAULT_POLL_INTERVAL
         try:
             cfg = get_config()
@@ -2903,8 +2921,10 @@ def start_idle_watcher_worker() -> None:
         if IDLE_WATCHER_THREAD and IDLE_WATCHER_THREAD.is_alive():
             return
         thread = threading.Thread(target=idle_watcher_worker_loop, name="idle-watcher", daemon=True)
-        thread.start()
+        # Register before start() so the new loop sees itself as the live thread
+        # on its very first iteration and does not immediately self-exit.
         IDLE_WATCHER_THREAD = thread
+        thread.start()
 
     log("Idle watcher worker initialized.")
 
@@ -4414,6 +4434,12 @@ class RescanRateLimiter:
             return False
         self._stamps.append(now)
         return True
+
+    def refund(self) -> None:
+        """Give back the most recently consumed slot — e.g. the enqueue that
+        slot was taken for turned out to fail, so no re-scan actually happened."""
+        if self._stamps:
+            self._stamps.pop()
 
 
 BRAIN_SUMMARY_MAX_TARGETS = 25

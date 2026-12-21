@@ -328,6 +328,7 @@ def test_tick_brain_branch_never_breaks_rescan(monkeypatch):
 
 def test_worker_loop_does_not_park_when_only_brain_enabled(monkeypatch):
     """The loop must reach idle_watcher_tick when only the brain flag is on."""
+    monkeypatch.setattr(main, "IDLE_WATCHER_THREAD", threading.current_thread())
     monkeypatch.setattr(main, "IDLE_RESCAN_ENABLED", False)
     monkeypatch.setattr(main, "BRAIN_SUGGEST_ENABLED", True)
     monkeypatch.setattr(main, "get_config",
@@ -348,6 +349,7 @@ def test_worker_loop_does_not_park_when_only_brain_enabled(monkeypatch):
 
 
 def test_worker_loop_parks_when_both_off(monkeypatch):
+    monkeypatch.setattr(main, "IDLE_WATCHER_THREAD", threading.current_thread())
     monkeypatch.setattr(main, "IDLE_RESCAN_ENABLED", False)
     monkeypatch.setattr(main, "BRAIN_SUGGEST_ENABLED", False)
     monkeypatch.setattr(main, "get_config", lambda: {"idle_watcher_poll_interval": 1})
@@ -385,3 +387,52 @@ def test_apply_limits_starts_watcher_when_only_brain_enabled(monkeypatch):
     assert started == [True] and stopped == []
     assert main.BRAIN_SUGGEST_ENABLED is True
     assert main.IDLE_RESCAN_ENABLED is False
+
+
+# -------- Final review: orphaned-loop self-exit + force_rescan failure --------
+
+
+def test_worker_loop_self_exits_when_orphaned(monkeypatch):
+    """A loop that is no longer the registered thread terminates at once,
+    without ticking or sleeping — so a stop/start toggle never leaves two
+    loops racing the rate limiter / brain cadence / PENDING_RESCANS."""
+    sentinel = threading.Thread(target=lambda: None)  # not the current thread
+    monkeypatch.setattr(main, "IDLE_WATCHER_THREAD", sentinel)
+    monkeypatch.setattr(main, "IDLE_RESCAN_ENABLED", True)
+    monkeypatch.setattr(main, "BRAIN_SUGGEST_ENABLED", True)
+    ticks, slept = [], []
+    monkeypatch.setattr(main, "idle_watcher_tick", lambda ctx: ticks.append(ctx))
+    monkeypatch.setattr(main, "get_config", lambda: {})
+    monkeypatch.setattr(main.time, "sleep", lambda s: slept.append(s))
+    # Returns on its own (no infinite loop) because it is orphaned.
+    main.idle_watcher_worker_loop()
+    assert ticks == []
+    assert slept == []
+
+
+def test_stop_then_start_orphans_the_old_loop(monkeypatch):
+    """After stop() clears the global, the old loop self-exits instead of
+    unparking alongside a freshly started thread."""
+    monkeypatch.setattr(main, "IDLE_WATCHER_THREAD", None)  # as stop() leaves it
+    monkeypatch.setattr(main, "IDLE_RESCAN_ENABLED", True)
+    ticks = []
+    monkeypatch.setattr(main, "idle_watcher_tick", lambda ctx: ticks.append(ctx))
+    monkeypatch.setattr(main, "get_config", lambda: {})
+    monkeypatch.setattr(main.time, "sleep", lambda s: None)
+    main.idle_watcher_worker_loop()  # returns immediately; old loop is orphaned
+    assert ticks == []
+
+
+def test_tick_rescan_not_recorded_when_force_rescan_fails(monkeypatch):
+    """A failed enqueue leaves no PENDING entry and refunds the hourly slot."""
+    _base_setup(monkeypatch, max_jobs=2)
+    monkeypatch.setattr(main, "snapshot_target", lambda d: {"snap": d})
+    fr_calls = []
+    monkeypatch.setattr(main, "force_rescan",
+                        lambda d: fr_calls.append(d) or (False, "queue full"))
+    rl = main.RescanRateLimiter(2)
+    cfg = {"idle_rescan_enabled": True, "idle_confirm_polls": 1}
+    assert main.idle_watcher_tick(_ctx(cfg, rate_limiter=rl)) is None
+    assert fr_calls == ["stale.com"]
+    assert main.PENDING_RESCANS == {}   # nothing recorded
+    assert rl._stamps == []             # slot refunded, hourly budget not burned
