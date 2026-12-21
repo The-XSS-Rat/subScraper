@@ -4041,6 +4041,42 @@ def load_completed_jobs() -> Dict[str, Dict[str, Any]]:
     return jobs
 
 
+def max_completed_at_by_domain() -> Dict[str, str]:
+    """Latest completed_at (ISO string) per domain, from completed_jobs."""
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute("SELECT domain, MAX(completed_at) FROM completed_jobs GROUP BY domain")
+    return {row[0]: row[1] for row in cursor.fetchall() if row[0] and row[1]}
+
+
+def pick_stalest_domain(
+    latest_by_domain: Dict[str, Any],
+    active_domains: set,
+    freshness_days: int,
+    now: datetime,
+) -> Optional[str]:
+    """Pure: the domain with the oldest completion that is at least
+    freshness_days old, skipping active domains and unparseable timestamps."""
+    threshold = timedelta(days=freshness_days)
+    best_domain: Optional[str] = None
+    best_ts: Optional[datetime] = None
+    for domain, raw in latest_by_domain.items():
+        if domain in active_domains:
+            continue
+        try:
+            ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            age = now - ts
+        except (ValueError, TypeError):
+            continue
+        if age < threshold:
+            continue
+        if best_ts is None or ts < best_ts:
+            best_domain, best_ts = domain, ts
+    return best_domain
+
+
 def save_completed_jobs(job_keys: Optional[List[str]] = None) -> None:
     """
     Persist completed jobs.
