@@ -4364,12 +4364,12 @@ def build_brain_summary(targets: List[dict], now: datetime) -> dict:
 def brain_suggest_call(summary: dict) -> Optional[dict]:
     """POST the summary to the admin brain. Returns the parsed response only
     on HTTP 200 with ok:true; any failure is logged and yields None."""
-    url = os.environ.get("RECON_BRAIN_URL") or str(get_config().get("recon_brain_url") or "")
-    token = os.environ.get("RECON_BRAIN_TOKEN", "")
-    if not url:
-        log("brain: RECON_BRAIN_URL not configured")
-        return None
     try:
+        url = os.environ.get("RECON_BRAIN_URL") or str(get_config().get("recon_brain_url") or "")
+        token = os.environ.get("RECON_BRAIN_TOKEN", "")
+        if not url:
+            log("brain: RECON_BRAIN_URL not configured")
+            return None
         req = Request(
             url,
             data=json.dumps(summary).encode("utf-8"),

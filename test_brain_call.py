@@ -129,3 +129,13 @@ def test_call_sends_bearer_header(stub):
     s = stub()
     main.brain_suggest_call(SUMMARY)
     assert s.seen[0]["auth"] == "Bearer tok123"
+
+
+def test_call_returns_none_when_get_config_raises(monkeypatch):
+    monkeypatch.delenv("RECON_BRAIN_URL", raising=False)
+
+    def boom():
+        raise RuntimeError("corrupt config")
+
+    monkeypatch.setattr(main, "get_config", boom)
+    assert main.brain_suggest_call(SUMMARY) is None
