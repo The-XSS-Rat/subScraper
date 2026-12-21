@@ -613,3 +613,25 @@ def test_agent_principal_can_see_vulns_predicate():
     assert main.agent_principal_can_see_vulns({"type": "session", "is_admin": True}) is True
     assert main.agent_principal_can_see_vulns({"type": "session", "is_admin": False}) is False
     assert main.agent_principal_can_see_vulns(None) is False
+
+
+# ---- Task 6: client-side hiding of nuclei/nikto panels for members ----
+
+def test_index_html_declares_admin_flag():
+    html = main.INDEX_HTML
+    assert "let currentUserIsAdmin = false;" in html
+    assert "currentUserIsAdmin = !!(data.user && data.user.is_admin)" in html
+
+
+def test_index_html_guards_vuln_panels_with_is_admin():
+    html = main.INDEX_HTML
+    # overview Findings column (header + cell)
+    assert "${currentUserIsAdmin ? `<td>${findingsCount}</td>` : ''}" in html
+    assert "${currentUserIsAdmin ? '<th>Findings</th>' : ''}" in html
+    # subdomain table nuclei/nikto cells + headers
+    assert "${currentUserIsAdmin ? `<td>${nucleiBits}</td>" in html
+    assert "<td>${escapeHtml(niktoText)}</td>` : ''}" in html
+    assert "${currentUserIsAdmin ? '<th>Nuclei</th><th>Nikto</th>' : ''}" in html
+    # scan-status badges stay unconditional
+    assert "<span class=\"badge\">nuclei: ${flags.nuclei_done ? '✅' : '⏳'}</span>" in html
+    assert "<span class=\"badge\">nikto: ${flags.nikto_done ? '✅' : '⏳'}</span>" in html

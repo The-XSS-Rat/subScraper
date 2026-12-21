@@ -10446,12 +10446,16 @@ button:hover { background:#1d4ed8; }
 <script>
 console.log('[DEBUG] Script loading started');
 
+// Staff-only gate for nuclei/nikto findings UI (server already strips the data for members)
+let currentUserIsAdmin = false;
+
 // Load current user info
 async function loadUserInfo() {
   try {
     const resp = await fetch('/api/auth/user');
     const data = await resp.json();
     if (data.success && data.user) {
+      currentUserIsAdmin = !!(data.user && data.user.is_admin);
       const displayName = data.user.username + (data.user.is_admin ? ' (Admin)' : '');
       document.getElementById('username-display').textContent = displayName;
       
@@ -11793,7 +11797,7 @@ function renderOverviewTargets(targets) {
         <td>${idx + 1}</td>
         <td><a href="/domain/${encodeURIComponent(domain)}" class="link-btn">${escapeHtml(domain)}</a></td>
         <td>${subCount}</td>
-        <td>${findingsCount}</td>
+        ${currentUserIsAdmin ? `<td>${findingsCount}</td>` : ''}
         <td>${statusBadge}</td>
       </tr>
     `;
@@ -11807,7 +11811,7 @@ function renderOverviewTargets(targets) {
             <th>#</th>
             <th>Domain</th>
             <th>Subdomains</th>
-            <th>Findings</th>
+            ${currentUserIsAdmin ? '<th>Findings</th>' : ''}
             <th>Status</th>
           </tr>
         </thead>
@@ -11943,8 +11947,8 @@ function renderTargets(targets) {
           <td>${escapeHtml(sources)}</td>
           <td>${escapeHtml(httpSummary)}</td>
           <td>${screenshotLink || '—'}</td>
-          <td>${nucleiBits}</td>
-          <td>${escapeHtml(niktoText)}</td>
+          ${currentUserIsAdmin ? `<td>${nucleiBits}</td>
+          <td>${escapeHtml(niktoText)}</td>` : ''}
         </tr>
       `;
     }).join('');
@@ -12000,8 +12004,7 @@ function renderTargets(targets) {
               <th>Sources</th>
               <th>HTTP</th>
               <th>Screenshot</th>
-              <th>Nuclei</th>
-              <th>Nikto</th>
+              ${currentUserIsAdmin ? '<th>Nuclei</th><th>Nikto</th>' : ''}
             </tr>
           </thead>
           <tbody>${rows}</tbody>
