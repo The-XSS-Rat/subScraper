@@ -385,6 +385,13 @@ IDLE_WATCHER_DEFAULT_POLL_INTERVAL = 120  # seconds between decision ticks
 # domain -> before-snapshot; a re-scan in flight whose diff is reconciled by polling.
 PENDING_RESCANS: Dict[str, Dict[str, Any]] = {}
 
+# Brain cadence (Reconvault). The watcher stores the latest suggestion here for
+# the dashboard; LAST_BRAIN_CALL_TS tracks the previous attempt (success OR
+# failure) so the interval gate throttles calls and never retry-storms.
+LATEST_BRAIN_SUGGESTION: Optional[Dict[str, Any]] = None
+LAST_BRAIN_CALL_TS: Optional[float] = None
+_BRAIN_SUGGESTION_LOCK = threading.Lock()
+
 PIPELINE_STEPS = ["amass", "subfinder", "assetfinder", "findomain", "sublist3r", "crtsh", "github-subdomains", "dnsx", "httpx", "screenshots", "nuclei", "jsscan", "takeover", "cors", "nikto"]
 
 # Global rate limiter
@@ -1910,6 +1917,9 @@ def default_config() -> Dict[str, Any]:
         "idle_watcher_poll_interval": 120,
         "idle_confirm_polls": 3,
         "idle_rescan_max_per_hour": 2,
+        # Brain cadence (Reconvault) — default-off. Interval in seconds (6h).
+        "brain_suggest_enabled": False,
+        "brain_suggest_min_interval": 21600,
         "screenshots_per_page": 20,
         "setup_completed": False,
     }
@@ -2732,6 +2742,11 @@ def idle_watcher_tick(ctx: "IdleWatcherContext") -> Optional[str]:
         after = snapshot_target(domain)
         record_rescan_change(domain, diff_snapshots(before, after), now_dt)
 
+    # 1.5 Brain cadence — an independent branch on its own slow interval. A tick
+    #     may ask the brain, re-scan, both, or neither; this never touches the
+    #     re-scan gating below.
+    _idle_watcher_brain_branch(ctx, now_dt)
+
     # 2. Decide a new re-scan — every gate must hold.
     cfg = ctx.config or {}
     if not bool_from_value(cfg.get("idle_rescan_enabled", False)):
@@ -2763,6 +2778,67 @@ def idle_watcher_tick(ctx: "IdleWatcherContext") -> Optional[str]:
     PENDING_RESCANS[domain] = snapshot_target(domain)
     force_rescan(domain)
     return domain
+
+
+def _idle_watcher_brain_branch(ctx: "IdleWatcherContext", now_dt: datetime) -> Optional[dict]:
+    """Ask the admin brain for a suggest-only next move, on a slow cadence.
+
+    Fires only when brain_suggest_enabled, the box is idle, and at least
+    brain_suggest_min_interval seconds have elapsed since the last attempt. The
+    attempt time is recorded regardless of success so a failed call still
+    respects the interval (no retry storm). The call itself (up to 35s) holds no
+    lock. Returns the stored suggestion, or None when it did not fire/store."""
+    global LAST_BRAIN_CALL_TS
+
+    cfg = ctx.config or {}
+    if not bool_from_value(cfg.get("brain_suggest_enabled", False)):
+        return None
+    if not recon_is_idle():
+        return None
+    try:
+        interval = max(0, int(cfg.get("brain_suggest_min_interval", 21600)))
+    except (TypeError, ValueError):
+        interval = 21600
+
+    now_ts = time.time()
+    if LAST_BRAIN_CALL_TS is not None and (now_ts - LAST_BRAIN_CALL_TS) < interval:
+        return None
+    # Record the attempt before calling, so a slow/failed call never re-fires early.
+    LAST_BRAIN_CALL_TS = now_ts
+
+    targets = [{"host": host, "completed_at": ts}
+               for host, ts in max_completed_at_by_domain().items()]
+    suggestion = brain_suggest_call(build_brain_summary(targets, now_dt))
+    if suggestion is None:
+        return None
+    return store_brain_suggestion(suggestion, now_dt, targets)
+
+
+def store_brain_suggestion(suggestion: dict, when: datetime,
+                           targets: List[dict]) -> Dict[str, Any]:
+    """Persist the latest brain suggestion (text + timestamp + referenced
+    targets) for the dashboard. In-memory: the watcher and the dashboard server
+    share one process."""
+    global LATEST_BRAIN_SUGGESTION
+
+    hosts = [str(t.get("host") or t.get("domain") or "")
+             for t in (targets or []) if isinstance(t, dict)]
+    hosts = [h for h in hosts if h][:BRAIN_SUMMARY_MAX_TARGETS]
+    text = suggestion.get("suggestion") if isinstance(suggestion, dict) else None
+    stored = {
+        "suggestion": text,
+        "stored_at": when.isoformat(),
+        "targets": hosts,
+    }
+    with _BRAIN_SUGGESTION_LOCK:
+        LATEST_BRAIN_SUGGESTION = stored
+    return dict(stored)
+
+
+def latest_brain_suggestion() -> Optional[Dict[str, Any]]:
+    """The most recent stored brain suggestion, or None when none stored yet."""
+    with _BRAIN_SUGGESTION_LOCK:
+        return dict(LATEST_BRAIN_SUGGESTION) if LATEST_BRAIN_SUGGESTION is not None else None
 
 
 def idle_watcher_worker_loop() -> None:
@@ -9788,6 +9864,16 @@ button:hover { background:#1d4ed8; }
           <div id="overview-cors-findings"></div>
         </div>
         <div class="card" style="margin: 24px 0;">
+          <h3>Brain Suggestion</h3>
+          <p class="muted">The admin brain's most recent suggest-only next move. Advisory only; nothing runs automatically.</p>
+          <div id="overview-brain-suggestion"></div>
+        </div>
+        <div class="card" style="margin: 24px 0;">
+          <h3>Recent Auto Re-scans</h3>
+          <p class="muted">What the idle watcher found changed when it re-scanned the stalest targets.</p>
+          <div id="overview-recent-rescans"></div>
+        </div>
+        <div class="card" style="margin: 24px 0;">
           <h3>Recent Targets</h3>
           <p class="muted">Quick overview of all tracked domains</p>
           <div id="overview-targets-list"></div>
@@ -12036,6 +12122,56 @@ function initHowtoView() {
       }
     });
   }
+}
+
+function renderBrainSuggestion(suggestion) {
+  const container = document.getElementById('overview-brain-suggestion');
+  if (!container) return;
+  if (!suggestion || !suggestion.suggestion) {
+    container.innerHTML = '<div class="section-placeholder">No brain suggestion yet.</div>';
+    return;
+  }
+  const when = suggestion.stored_at ? escapeHtml(String(suggestion.stored_at)) : 'unknown';
+  const targets = Array.isArray(suggestion.targets) ? suggestion.targets : [];
+  const targetLabel = targets.length
+    ? targets.map((t) => escapeHtml(String(t))).join(', ')
+    : '<span class="muted">none</span>';
+  container.innerHTML =
+    '<p>' + escapeHtml(String(suggestion.suggestion)) + '</p>' +
+    '<p class="muted">Received: ' + when + '</p>' +
+    '<p class="muted">Targets considered: ' + targetLabel + '</p>';
+}
+
+function renderRecentRescans(rescans) {
+  const container = document.getElementById('overview-recent-rescans');
+  if (!container) return;
+  const entries = Array.isArray(rescans) ? rescans : [];
+  if (!entries.length) {
+    container.innerHTML = '<div class="section-placeholder">No automatic re-scans yet.</div>';
+    return;
+  }
+  const rows = entries.map((entry) => {
+    const change = (entry && entry.change) || {};
+    const added = Array.isArray(change.subdomains_added) ? change.subdomains_added.length : 0;
+    const removed = Array.isArray(change.subdomains_removed) ? change.subdomains_removed.length : 0;
+    const statusChanges = Array.isArray(change.status_changes) ? change.status_changes.length : 0;
+    const newTakeovers = Array.isArray(change.new_takeovers) ? change.new_takeovers.length : 0;
+    const nucleiDelta = Number(change.nuclei_delta || 0);
+    const when = entry && entry.when ? escapeHtml(String(entry.when)) : '';
+    return '<tr>' +
+      '<td>' + escapeHtml(String((entry && entry.domain) || '')) + '</td>' +
+      '<td>+' + added + ' / -' + removed + '</td>' +
+      '<td>' + statusChanges + '</td>' +
+      '<td>' + newTakeovers + '</td>' +
+      '<td>' + (nucleiDelta >= 0 ? '+' : '') + nucleiDelta + '</td>' +
+      '<td class="muted">' + when + '</td>' +
+      '</tr>';
+  }).join('');
+  container.innerHTML =
+    '<div class="table-wrapper"><table class="targets-table"><thead><tr>' +
+    '<th>Domain</th><th>Subdomains</th><th>Status changes</th>' +
+    '<th>New takeovers</th><th>Nuclei &Delta;</th><th>When</th>' +
+    '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
 function renderOverviewTargets(targets) {
@@ -14932,6 +15068,8 @@ async function fetchState() {
     renderJobs(data.running_jobs || []);
     renderQueue(data.queued_jobs || [], data.queued_total);
     renderOverviewTargets(data.targets || {});
+    renderBrainSuggestion(data.brain_suggestion);
+    renderRecentRescans(data.recent_rescans || []);
     renderJsFindingsOverview(data.targets || {});
     renderTakeoverOverview(data.targets || {});
     renderCorsOverview(data.targets || {});
@@ -17040,6 +17178,8 @@ def build_state_payload_summary() -> Dict[str, Any]:
         "tools": tool_info,
         "workers": snapshot_workers(),
         "monitors": list_monitors(),
+        "brain_suggestion": latest_brain_suggestion(),
+        "recent_rescans": recent_rescan_changes(),
     }
 
 

@@ -170,3 +170,117 @@ def test_tick_reconciles_completed_rescan(monkeypatch):
     assert main.PENDING_RESCANS == {}
     assert diff_args == {"before": {"before": 1}, "after": {"after": 2}}
     assert recorded == [("done.com", {"delta": True})]
+
+
+# ---------------- Task 8: brain cadence branch ----------------
+
+
+def _brain_setup(monkeypatch):
+    """Idle box, clean pending/job state, and a reset brain cadence so the
+    brain branch is free to fire on the first tick."""
+    monkeypatch.setattr(main, "MAX_RUNNING_JOBS", 2)
+    monkeypatch.setattr(main, "PENDING_RESCANS", {})
+    monkeypatch.setattr(main, "RUNNING_JOBS", {})
+    monkeypatch.setattr(main, "JOB_QUEUE", deque())
+    monkeypatch.setattr(main, "recon_is_idle", lambda: True)
+    monkeypatch.setattr(main, "max_completed_at_by_domain",
+                        lambda: {"a.com": OLD_TS, "b.com": OLD_TS})
+    monkeypatch.setattr(main, "LATEST_BRAIN_SUGGESTION", None)
+    monkeypatch.setattr(main, "LAST_BRAIN_CALL_TS", None)
+
+
+def test_tick_calls_brain_when_interval_elapsed(monkeypatch):
+    _brain_setup(monkeypatch)
+    seen = {}
+    monkeypatch.setattr(
+        main, "brain_suggest_call",
+        lambda summary: seen.update(summary=summary) or {"ok": True, "suggestion": "scan a.com"})
+    # idle_rescan absent: only the brain branch may act.
+    cfg = {"brain_suggest_enabled": True, "brain_suggest_min_interval": 3600}
+    main.idle_watcher_tick(_ctx(cfg))
+    stored = main.latest_brain_suggestion()
+    assert stored is not None
+    assert stored["suggestion"] == "scan a.com"
+    assert "a.com" in stored["targets"]
+    # Brain input carried only host/age/flags — no member PII.
+    assert set(seen["summary"]["targets"][0]) == {"host", "age_days", "flags"}
+
+
+def test_tick_skips_brain_within_interval(monkeypatch):
+    _brain_setup(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        main, "brain_suggest_call",
+        lambda summary: calls.append(summary) or {"ok": True, "suggestion": "x"})
+    cfg = {"brain_suggest_enabled": True, "brain_suggest_min_interval": 3600}
+    ctx = _ctx(cfg)
+    main.idle_watcher_tick(ctx)   # fires
+    main.idle_watcher_tick(ctx)   # within interval -> skipped
+    main.idle_watcher_tick(ctx)   # still within -> skipped
+    assert len(calls) == 1
+
+
+def test_tick_skips_brain_when_disabled(monkeypatch):
+    _brain_setup(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        main, "brain_suggest_call",
+        lambda summary: calls.append(summary) or {"ok": True, "suggestion": "x"})
+    cfg = {"brain_suggest_enabled": False, "brain_suggest_min_interval": 0}
+    assert main.idle_watcher_tick(_ctx(cfg)) is None
+    assert calls == []
+    assert main.latest_brain_suggestion() is None
+
+
+def test_tick_brain_records_time_even_on_failure(monkeypatch):
+    """A failed brain call still consumes the interval — no retry storm."""
+    _brain_setup(monkeypatch)
+    calls = []
+    monkeypatch.setattr(main, "brain_suggest_call",
+                        lambda summary: calls.append(summary) or None)
+    cfg = {"brain_suggest_enabled": True, "brain_suggest_min_interval": 3600}
+    ctx = _ctx(cfg)
+    main.idle_watcher_tick(ctx)   # attempt (fails, stores nothing)
+    main.idle_watcher_tick(ctx)   # within interval -> no retry
+    assert len(calls) == 1
+    assert main.latest_brain_suggestion() is None
+
+
+def test_tick_skips_brain_when_busy(monkeypatch):
+    _brain_setup(monkeypatch)
+    monkeypatch.setattr(main, "recon_is_idle", lambda: False)  # busy
+    calls = []
+    monkeypatch.setattr(
+        main, "brain_suggest_call",
+        lambda summary: calls.append(summary) or {"ok": True, "suggestion": "x"})
+    cfg = {"brain_suggest_enabled": True, "brain_suggest_min_interval": 0}
+    assert main.idle_watcher_tick(_ctx(cfg)) is None
+    assert calls == []
+
+
+def test_brain_branch_does_not_enqueue_rescan(monkeypatch):
+    """Independence: brain on, re-scan off -> brain fires, no force_rescan."""
+    _brain_setup(monkeypatch)
+    rescans = _record_force_rescan(monkeypatch)
+    monkeypatch.setattr(main, "brain_suggest_call",
+                        lambda summary: {"ok": True, "suggestion": "x"})
+    cfg = {"brain_suggest_enabled": True, "brain_suggest_min_interval": 0,
+           "idle_rescan_enabled": False}
+    main.idle_watcher_tick(_ctx(cfg))
+    assert rescans == []
+    assert main.latest_brain_suggestion() is not None
+
+
+def test_rescan_branch_does_not_call_brain(monkeypatch):
+    """Independence: re-scan on, brain off -> re-scan fires, no brain call."""
+    _base_setup(monkeypatch, max_jobs=2)
+    monkeypatch.setattr(main, "LATEST_BRAIN_SUGGESTION", None)
+    monkeypatch.setattr(main, "LAST_BRAIN_CALL_TS", None)
+    calls = _record_force_rescan(monkeypatch)
+    brain_calls = []
+    monkeypatch.setattr(main, "brain_suggest_call", lambda s: brain_calls.append(s) or None)
+    cfg = {"idle_rescan_enabled": True, "idle_confirm_polls": 1,
+           "brain_suggest_enabled": False}
+    assert main.idle_watcher_tick(_ctx(cfg)) == "stale.com"
+    assert calls == ["stale.com"]
+    assert brain_calls == []
