@@ -507,6 +507,10 @@ def _bypass_status(http, path):
     "/results/httpx_/%2e%2e/nuclei_x.json",
     "/results/httpx_%2f%2e%2e%2fnuclei_x.json",
     "/results/ffuf_/../nikto_x.json",
+    "/results/httpx_/../NUCLEI_x.json",
+    "/results/httpx_/../NIKTO_x.json",
+    "/results/ffuf_/../NUCLEI_x.json",
+    "/results/ffuf_/../Nikto_x.json",
 ])
 def test_results_prefix_traversal_bypass_blocked_for_member(http, path):
     status, body = _bypass_status(http, path)
@@ -667,3 +671,88 @@ def test_index_html_guards_report_drilldown_findings_tables():
     assert "if (currentUserIsAdmin) {\n    makeSortable(detail.querySelector('#nuclei-table'));" in html
     # subdomains table sort stays unconditional
     assert "\n  makeSortable(detail.querySelector('#subdomains-table'));" in html
+
+
+# ---- Final-review fixes ----
+
+def test_results_case_variant_blocked_for_member_admin_ok(http):
+    # Seed lowercase files with a secret; mixed-case request must not reach them
+    # on case-insensitive filesystems (macOS/APFS).
+    (main.DATA_DIR / "nuclei_x.json").write_text('{"secret": "NUCLEI-SECRET"}')
+    (main.DATA_DIR / "nikto_x.json").write_text('{"secret": "NIKTO-SECRET"}')
+    for path in ("/results/httpx_/../NUCLEI_x.json", "/results/httpx_/../NIKTO_x.json",
+                 "/results/ffuf_/../NUCLEI_x.json"):
+        status, body = _bypass_status(http, path)
+        assert status in (403, 404), path
+        assert "SECRET" not in body, path
+    status, _, _ = http.call("/results/nuclei_x.json", http.admin)
+    assert status == 200
+
+
+def test_state_api_summary_default_strips_vulns_for_member(http):
+    # Default dashboard path: no full=true (summary payload).
+    _, member, _ = http.call("/api/state", http.member)
+    blob = json.dumps(member)
+    assert "jenkins-panel" not in blob
+    assert "Directory indexing found" not in blob
+    sub = member["targets"][_DOMAIN]["subdomains"].get(_SUB)
+    if sub is not None:
+        assert "nuclei" not in sub and "nikto" not in sub
+    _, admin, _ = http.call("/api/state", http.admin)
+    asub = admin["targets"][_DOMAIN]["subdomains"][_SUB]
+    assert asub.get("nuclei") and asub.get("nikto")
+
+
+def test_standalone_detail_pages_guard_vuln_sections_with_is_admin():
+    dom = main.generate_domain_detail_page("example.com")
+    sub = main.generate_subdomain_detail_page("example.com", "a.example.com")
+    for page in (dom, sub):
+        assert "let isAdmin = false;" in page
+        assert "fetch('/api/auth/user')" in page
+        assert "isAdmin = !!(data.success && data.user && data.user.is_admin)" in page
+    # Domain page: stat cards, findings header and cell are conditional
+    gate = dom.index("${isAdmin ? `")
+    for needle in ("Nuclei Findings</div>", "Nikto Findings</div>", "Max Severity</div>"):
+        assert dom.index(needle) > gate
+    assert "${isAdmin ? '<th>Findings</th>' : ''}" in dom
+    assert "${isAdmin ? `<td>${findings > 0" in dom
+    # Subdomain page: both findings sections sit inside an `if (isAdmin)` block
+    start = sub.index("if (isAdmin) {")
+    end = sub.index("Discovered URLs/Endpoints section")
+    guarded = sub[start:end]
+    assert "Nuclei Findings (" in guarded and "Nikto Findings (" in guarded
+    assert "Nuclei Findings (" not in sub[:start] and "Nikto Findings (" not in sub[end:]
+    # Scan-status badges stay visible to everyone
+    assert "nuclei_done: 'Nuclei'" in dom and "nikto_done: 'Nikto'" in dom
+
+
+# ---- Agent API-KEY principal still gets full findings ----
+
+def test_agent_api_key_principal_sees_full_findings(http, agent_program):
+    ok, _, rec = main.create_agent_api_key(
+        "vv-key", ["findings:read", "assets:read", "programs:read"], None, None, "vv-admin")
+    assert ok, rec
+    key = rec["api_key"]
+
+    def kcall(path):
+        req = urllib.request.Request(http.base + path, method="GET")
+        req.add_header("Authorization", f"Bearer {key}")
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, {}
+
+    status, assets = kcall(f"/api/agent/programs/{agent_program}/assets")
+    assert status == 200
+    r = assets["assets"][0]
+    assert r["findings"] == {"nuclei": 2, "nikto": 1}
+    assert sum(r["severity_counts"].values()) == 3
+
+    status, st = kcall(f"/api/agent/programs/{agent_program}/status")
+    assert status == 200
+    assert sum(st["severity_totals"].values()) == 3
+
+    status, fnd = kcall(f"/api/agent/programs/{agent_program}/findings")
+    assert status == 200
+    assert "t1" in json.dumps(fnd)

@@ -17353,8 +17353,21 @@ function refreshPagination(table, state, pagerEl) {{
   `;
 }}
 
+// Staff-only vuln UI: members get the stripped API payload; hide the empty shells too.
+let isAdmin = false;
+async function loadAdminFlag() {{
+  try {{
+    const resp = await fetch('/api/auth/user');
+    const data = await resp.json();
+    isAdmin = !!(data.success && data.user && data.user.is_admin);
+  }} catch (_) {{
+    isAdmin = false;
+  }}
+}}
+
 async function loadDomainDetail() {{
   try {{
+    await loadAdminFlag();
     const resp = await fetch(`/api/domain/${{encodeURIComponent(domain)}}`);
     if (!resp.ok) throw new Error('Failed to load domain data');
     const data = await resp.json();
@@ -17421,6 +17434,7 @@ function renderDomainDetail(info) {{
         <div class="label">Screenshots</div>
         <div class="value">${{screenshotCount}}</div>
       </div>
+      ${{isAdmin ? `
       <div class="stat-card">
         <div class="label">Nuclei Findings</div>
         <div class="value">${{nucleiCount}}</div>
@@ -17433,6 +17447,7 @@ function renderDomainDetail(info) {{
         <div class="label">Max Severity</div>
         <div class="value"><span class="severity-pill ${{maxSeverity}}">${{maxSeverity}}</span></div>
       </div>
+      ` : ''}}
       <div class="stat-card">
         <div class="label">Progress</div>
         <div class="value">${{progress}}%</div>
@@ -17499,7 +17514,7 @@ function renderDomainDetail(info) {{
             <th>Status</th>
             <th>HTTP Status</th>
             <th>Title</th>
-            <th>Findings</th>
+            ${{isAdmin ? '<th>Findings</th>' : ''}}
           </tr>
         </thead>
         <tbody>
@@ -17529,7 +17544,7 @@ function renderDomainDetail(info) {{
         <td>${{interestingBadge}}</td>
         <td>${{httpx.status_code || '—'}}</td>
         <td>${{escapeHtml(httpx.title || '—')}}</td>
-        <td>${{findings > 0 ? findings + ' findings' : '—'}}</td>
+        ${{isAdmin ? `<td>${{findings > 0 ? findings + ' findings' : '—'}}</td>` : ''}}
       </tr>
     `;
   }});
@@ -17715,8 +17730,21 @@ function fmtTime(iso) {{
   }}
 }}
 
+// Staff-only vuln UI: members get the stripped API payload; hide the empty shells too.
+let isAdmin = false;
+async function loadAdminFlag() {{
+  try {{
+    const resp = await fetch('/api/auth/user');
+    const data = await resp.json();
+    isAdmin = !!(data.success && data.user && data.user.is_admin);
+  }} catch (_) {{
+    isAdmin = false;
+  }}
+}}
+
 async function loadSubdomainDetail() {{
   try {{
+    await loadAdminFlag();
     const resp = await fetch(`/api/subdomain/${{encodeURIComponent(domain)}}/${{encodeURIComponent(subdomain)}}`);
     if (!resp.ok) throw new Error('Failed to load subdomain data');
     const data = await resp.json();
@@ -17818,74 +17846,77 @@ function renderSubdomainDetail(info, history, endpoints, flags) {{
     </div>
   `;
   
-  // Nuclei section
-  html += `<div class="section"><h2>Nuclei Findings (${{nuclei.length}})</h2>`;
-  if (nuclei.length) {{
-    html += `
-      <table>
-        <thead>
-          <tr>
-            <th>Severity</th>
-            <th>Template</th>
-            <th>Name</th>
-            <th>Matched At</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${{nuclei.map(finding => {{
-            const severity = (finding.severity || 'INFO').toUpperCase();
-            const templateId = finding.template_id || finding['template-id'] || 'N/A';
-            const name = finding.name || '';
-            const matchedAt = finding.matched_at || finding['matched-at'] || finding.url || '';
-            return `
-              <tr>
-                <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
-                <td>${{escapeHtml(templateId)}}</td>
-                <td>${{escapeHtml(name)}}</td>
-                <td>${{escapeHtml(matchedAt)}}</td>
-              </tr>
-            `;
-          }}).join('')}}
-        </tbody>
-      </table>
-    `;
-  }} else {{
-    html += '<p class="muted">No Nuclei findings</p>';
-  }}
-  html += '</div>';
+  if (isAdmin) {{
+    // Nuclei section
+    html += `<div class="section"><h2>Nuclei Findings (${{nuclei.length}})</h2>`;
+    if (nuclei.length) {{
+      html += `
+        <table>
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Template</th>
+              <th>Name</th>
+              <th>Matched At</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${{nuclei.map(finding => {{
+              const severity = (finding.severity || 'INFO').toUpperCase();
+              const templateId = finding.template_id || finding['template-id'] || 'N/A';
+              const name = finding.name || '';
+              const matchedAt = finding.matched_at || finding['matched-at'] || finding.url || '';
+              return `
+                <tr>
+                  <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
+                  <td>${{escapeHtml(templateId)}}</td>
+                  <td>${{escapeHtml(name)}}</td>
+                  <td>${{escapeHtml(matchedAt)}}</td>
+                </tr>
+              `;
+            }}).join('')}}
+          </tbody>
+        </table>
+      `;
+    }} else {{
+      html += '<p class="muted">No Nuclei findings</p>';
+    }}
+    html += '</div>';
   
-  // Nikto section
-  html += `<div class="section"><h2>Nikto Findings (${{nikto.length}})</h2>`;
-  if (nikto.length) {{
-    html += `
-      <table>
-        <thead>
-          <tr>
-            <th>Severity</th>
-            <th>Message</th>
-            <th>Reference</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${{nikto.map(finding => {{
-            const severity = ((finding.severity || finding.risk) || 'INFO').toUpperCase();
-            const message = finding.msg || finding.description || finding.raw || '';
-            const reference = finding.uri || (finding.osvdb ? `OSVDB-${{finding.osvdb}}` : '') || '—';
-            return `
-              <tr>
-                <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
-                <td>${{escapeHtml(message)}}</td>
-                <td>${{escapeHtml(reference)}}</td>
-              </tr>
-            `;
-          }}).join('')}}
-        </tbody>
-      </table>
-    `;
-  }} else {{
-    html += '<p class="muted">No Nikto findings</p>';
+    // Nikto section
+    html += `<div class="section"><h2>Nikto Findings (${{nikto.length}})</h2>`;
+    if (nikto.length) {{
+      html += `
+        <table>
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Message</th>
+              <th>Reference</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${{nikto.map(finding => {{
+              const severity = ((finding.severity || finding.risk) || 'INFO').toUpperCase();
+              const message = finding.msg || finding.description || finding.raw || '';
+              const reference = finding.uri || (finding.osvdb ? `OSVDB-${{finding.osvdb}}` : '') || '—';
+              return `
+                <tr>
+                  <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
+                  <td>${{escapeHtml(message)}}</td>
+                  <td>${{escapeHtml(reference)}}</td>
+                </tr>
+              `;
+            }}).join('')}}
+          </tbody>
+        </table>
+      `;
+    }} else {{
+      html += '<p class="muted">No Nikto findings</p>';
+    }}
+    html += '</div>';
+  
   }}
-  html += '</div>';
   
   // Discovered URLs/Endpoints section
   html += `
@@ -20366,7 +20397,7 @@ form.addEventListener('submit', async (e) => {
             
             # Raw nuclei/nikto output is staff-only. Decide on the RESOLVED filename so
             # prefix tricks like httpx_/../nuclei_x.json cannot slip past; httpx/ffuf stay open.
-            if requested.name.startswith(("nuclei_", "nikto_")) and not viewer_can_see_vulns(self._get_current_user()):
+            if requested.name.lower().startswith(("nuclei_", "nikto_")) and not viewer_can_see_vulns(self._get_current_user()):
                 self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
                 return
             
