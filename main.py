@@ -4324,6 +4324,75 @@ class RescanRateLimiter:
         return True
 
 
+BRAIN_SUMMARY_MAX_TARGETS = 25
+BRAIN_SUMMARY_MAX_STR = 120
+BRAIN_SUMMARY_MAX_FLAGS = 8
+BRAIN_CALL_TIMEOUT = 35
+
+
+def _brain_clip(value: Any, limit: int = BRAIN_SUMMARY_MAX_STR) -> str:
+    return str(value if value is not None else "")[:limit]
+
+
+def build_brain_summary(targets: List[dict], now: datetime) -> dict:
+    """Bounded brain input: hostnames, ages and flags only (no member PII).
+    A target may give age_days directly or a completed_at timestamp."""
+    out: List[Dict[str, Any]] = []
+    for t in list(targets or [])[:BRAIN_SUMMARY_MAX_TARGETS]:
+        if not isinstance(t, dict):
+            continue
+        host = _brain_clip(t.get("host") or t.get("domain"))
+        if not host:
+            continue
+        age = t.get("age_days")
+        if not isinstance(age, (int, float)) or isinstance(age, bool):
+            age = None
+            raw = t.get("completed_at")
+            if raw:
+                try:
+                    ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    age = max(0, (now - ts).days)
+                except (ValueError, TypeError):
+                    age = None
+        flags = [_brain_clip(f, 40) for f in (t.get("flags") or [])][:BRAIN_SUMMARY_MAX_FLAGS]
+        out.append({"host": host, "age_days": age, "flags": flags})
+    return {"targets": out}
+
+
+def brain_suggest_call(summary: dict) -> Optional[dict]:
+    """POST the summary to the admin brain. Returns the parsed response only
+    on HTTP 200 with ok:true; any failure is logged and yields None."""
+    url = os.environ.get("RECON_BRAIN_URL") or str(get_config().get("recon_brain_url") or "")
+    token = os.environ.get("RECON_BRAIN_TOKEN", "")
+    if not url:
+        log("brain: RECON_BRAIN_URL not configured")
+        return None
+    try:
+        req = Request(
+            url,
+            data=json.dumps(summary).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        with urlopen(req, timeout=BRAIN_CALL_TIMEOUT) as resp:
+            if resp.status != 200:
+                log(f"brain: unexpected HTTP {resp.status}")
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict) or data.get("ok") is not True or "suggestion" not in data:
+            log("brain: response not ok")
+            return None
+        return data
+    except Exception as exc:  # URLError/HTTPError/timeout/JSON/anything: degrade silently
+        log(f"brain: call failed ({type(exc).__name__})")
+        return None
+
+
 def pick_stalest_domain(
     latest_by_domain: Dict[str, Any],
     active_domains: set,
