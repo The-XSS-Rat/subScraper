@@ -75,3 +75,67 @@ def test_max_completed_at_by_domain(monkeypatch):
         "a.com": "2026-12-10T00:00:00+00:00",
         "b.com": "2026-11-05T00:00:00+00:00",
     }
+
+
+# ---------------- Task 3: forced re-scan ----------------
+
+import pytest  # noqa: E402
+from main import RescanRateLimiter, force_rescan  # noqa: E402
+
+
+@pytest.fixture
+def tmp_recon_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(main, "DB_FILE", tmp_path / "recon.db")
+    monkeypatch.setattr(main, "DB_CONN", None)
+    main.init_database()
+    yield
+    if main.DB_CONN is not None:
+        main.DB_CONN.close()
+
+
+def _seed_done_target(domain, options=None):
+    state = {"targets": {}}
+    tgt = main.ensure_target_state(state, domain)
+    for key in list(tgt["flags"]):
+        tgt["flags"][key] = True
+    if options:
+        tgt["options"].update(options)
+    main.save_state(state)
+
+
+def test_force_rescan_clears_all_done_flags(tmp_recon_db, monkeypatch):
+    monkeypatch.setattr(main, "start_pipeline_job", lambda *a, **k: (True, "queued"))
+    _seed_done_target("a.com")
+    assert all(main.load_state("a.com")["targets"]["a.com"]["flags"].values())
+    assert force_rescan("a.com") == (True, "queued")
+    flags = main.load_state("a.com")["targets"]["a.com"]["flags"]
+    assert flags and not any(flags.values())
+    assert all(k.endswith("_done") for k in flags)
+
+
+def test_force_rescan_enqueues(tmp_recon_db, monkeypatch):
+    calls = []
+
+    def fake(domain, wordlist, skip_nikto, interval):
+        calls.append((domain, wordlist, skip_nikto, interval))
+        return True, "ok"
+
+    monkeypatch.setattr(main, "start_pipeline_job", fake)
+    _seed_done_target("a.com", {"skip_nikto": True})
+    force_rescan("a.com")
+    assert calls == [("a.com", None, True, None)]
+
+
+def test_force_rescan_unknown_domain_does_not_enqueue(tmp_recon_db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "start_pipeline_job", lambda *a, **k: calls.append(a) or (True, "x"))
+    ok, _ = force_rescan("nope.com")
+    assert ok is False and calls == []
+
+
+def test_rate_limiter_blocks_beyond_cap():
+    r = RescanRateLimiter(2)
+    t0 = 1000.0
+    assert r.allow(t0) and r.allow(t0) and not r.allow(t0)
+    assert r.allow(t0 + 3601)

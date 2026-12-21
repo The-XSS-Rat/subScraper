@@ -4049,6 +4049,43 @@ def max_completed_at_by_domain() -> Dict[str, str]:
     return {row[0]: row[1] for row in cursor.fetchall() if row[0] and row[1]}
 
 
+def force_rescan(domain: str) -> Tuple[bool, str]:
+    """Reset every *_done flag on the target so the idempotent pipeline re-runs
+    all steps, persist, then enqueue a fresh scan. Dedup and the queue ceiling
+    are enforced by start_pipeline_job. Unknown targets are not enqueued."""
+    normalized = (domain or "").strip().lower()
+    if not normalized:
+        return False, "Domain is required."
+    state = load_state(normalized)
+    if normalized not in state.get("targets", {}):
+        return False, f"Unknown target {normalized}."
+    tgt = ensure_target_state(state, normalized)
+    flags = tgt["flags"]
+    for key in list(flags):
+        if key.endswith("_done"):
+            flags[key] = False
+    save_state(state)
+    skip_nikto = tgt.get("options", {}).get("skip_nikto")
+    if skip_nikto is None:
+        skip_nikto = bool(get_config().get("skip_nikto_by_default", False))
+    return start_pipeline_job(normalized, None, bool(skip_nikto), None)
+
+
+class RescanRateLimiter:
+    """Rolling one-hour cap on automatic re-scans."""
+
+    def __init__(self, max_per_hour: int) -> None:
+        self.max_per_hour = max_per_hour
+        self._stamps: List[float] = []
+
+    def allow(self, now: float) -> bool:
+        self._stamps = [t for t in self._stamps if now - t < 3600]
+        if len(self._stamps) >= self.max_per_hour:
+            return False
+        self._stamps.append(now)
+        return True
+
+
 def pick_stalest_domain(
     latest_by_domain: Dict[str, Any],
     active_domains: set,
