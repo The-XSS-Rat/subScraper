@@ -356,6 +356,24 @@ COMPLETED_JOBS: Dict[str, Dict[str, Any]] = {}  # Store completed job reports
 MAX_COMPLETED_JOBS_PER_DOMAIN = 10  # Keep last N completed jobs per domain
 MAX_COMPLETED_JOB_LOG_LINES = 50  # Log tail kept per finished job (full log is in the history table)
 JOB_LOCK = threading.Lock()
+
+
+def recon_is_idle() -> bool:
+    """True when nothing is queued and no job thread is alive."""
+    with JOB_LOCK:
+        return len(JOB_QUEUE) == 0 and count_active_jobs_locked() == 0
+
+
+class IdleCounter:
+    """Counts consecutive idle observations; any busy observation resets it."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def observe(self, idle: bool) -> int:
+        self.count = self.count + 1 if idle else 0
+        return self.count
+
 PIPELINE_STEPS = ["amass", "subfinder", "assetfinder", "findomain", "sublist3r", "crtsh", "github-subdomains", "dnsx", "httpx", "screenshots", "nuclei", "jsscan", "takeover", "cors", "nikto"]
 
 # Global rate limiter
