@@ -3895,6 +3895,83 @@ def request_dashboard_refresh() -> None:
             _DASHBOARD_THREAD.start()
 
 
+VULN_SCANNER_KEYS = ("nuclei", "nikto")
+
+
+def viewer_can_see_vulns(user: Optional[Dict[str, Any]]) -> bool:
+    """Only staff (admin) users may see nuclei and nikto output."""
+    return isinstance(user, dict) and bool(user.get("is_admin"))
+
+
+def strip_subdomain_vulns(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a shallow copy of one subdomain entry without nuclei/nikto findings."""
+    if not isinstance(entry, dict):
+        return entry
+    return {key: value for key, value in entry.items() if key not in VULN_SCANNER_KEYS}
+
+
+def _history_source_is_vuln(event: Any) -> bool:
+    """True when a history event came from nuclei or nikto.
+
+    Sources are the pipeline step ("nuclei", "nikto") or "<tool> stderr" variants
+    (stderr is upper-cased for steps, e.g. "NUCLEI stderr"), so match the first word.
+    """
+    if not isinstance(event, dict):
+        return False
+    words = str(event.get("source") or "").strip().lower().split()
+    if not words:
+        return False
+    return words[0].rsplit("/", 1)[-1] in VULN_SCANNER_KEYS
+
+
+def strip_history_vulns(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """New list of history events without nuclei/nikto output."""
+    if not isinstance(events, list):
+        return events
+    return [evt for evt in events if not _history_source_is_vuln(evt)]
+
+
+def _strip_subdomains_in_place(target: Dict[str, Any]) -> None:
+    subdomains = target.get("subdomains")
+    if not isinstance(subdomains, dict):
+        return
+    for name, entry in subdomains.items():
+        if isinstance(entry, dict):
+            for key in VULN_SCANNER_KEYS:
+                entry.pop(key, None)
+
+
+def strip_target_vulns(target: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep copy of one target with nuclei/nikto removed from every subdomain."""
+    result = copy.deepcopy(target)
+    if isinstance(result, dict):
+        _strip_subdomains_in_place(result)
+    return result
+
+
+def strip_state_payload_vulns(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep copy of a state payload with nuclei/nikto removed everywhere they appear."""
+    result = copy.deepcopy(payload)
+    if not isinstance(result, dict):
+        return result
+    targets = result.get("targets")
+    if isinstance(targets, dict):
+        for target in targets.values():
+            if isinstance(target, dict):
+                _strip_subdomains_in_place(target)
+    rescans = result.get("recent_rescans")
+    if isinstance(rescans, list):
+        for rescan in rescans:
+            if isinstance(rescan, dict):
+                rescan.pop("nuclei_delta", None)
+    jobs = result.get("running_jobs")
+    if isinstance(jobs, list):
+        for job in jobs:
+            if isinstance(job, dict) and isinstance(job.get("logs"), list):
+                job["logs"] = strip_history_vulns(job["logs"])
+    return result
+
+
 def public_state(state: Dict[str, Any]) -> Dict[str, Any]:
     """Drop load_state()'s internal bookkeeping keys before a state is exported."""
     return {key: value for key, value in state.items() if not key.startswith("_")}
@@ -10369,12 +10446,16 @@ button:hover { background:#1d4ed8; }
 <script>
 console.log('[DEBUG] Script loading started');
 
+// Staff-only gate for nuclei/nikto findings UI (server already strips the data for members)
+let currentUserIsAdmin = false;
+
 // Load current user info
 async function loadUserInfo() {
   try {
     const resp = await fetch('/api/auth/user');
     const data = await resp.json();
     if (data.success && data.user) {
+      currentUserIsAdmin = !!(data.user && data.user.is_admin);
       const displayName = data.user.username + (data.user.is_admin ? ' (Admin)' : '');
       document.getElementById('username-display').textContent = displayName;
       
@@ -10383,6 +10464,16 @@ async function loadUserInfo() {
         const userMgmtTab = document.getElementById('user-mgmt-tab');
         if (userMgmtTab) {
           userMgmtTab.style.display = 'block';
+        }
+      }
+      // /api/state may have rendered before this resolved (flag was false): force
+      // the next fetch past the 304 short-circuit and repaint admin-only columns now.
+      if (currentUserIsAdmin) {
+        lastStateETag = null;
+        if (latestTargetsData && Object.keys(latestTargetsData).length) {
+          renderOverviewTargets(latestTargetsData);
+          renderTargets(latestTargetsData);
+          renderReports(latestTargetsData);
         }
       }
     }
@@ -11716,7 +11807,7 @@ function renderOverviewTargets(targets) {
         <td>${idx + 1}</td>
         <td><a href="/domain/${encodeURIComponent(domain)}" class="link-btn">${escapeHtml(domain)}</a></td>
         <td>${subCount}</td>
-        <td>${findingsCount}</td>
+        ${currentUserIsAdmin ? `<td>${findingsCount}</td>` : ''}
         <td>${statusBadge}</td>
       </tr>
     `;
@@ -11730,7 +11821,7 @@ function renderOverviewTargets(targets) {
             <th>#</th>
             <th>Domain</th>
             <th>Subdomains</th>
-            <th>Findings</th>
+            ${currentUserIsAdmin ? '<th>Findings</th>' : ''}
             <th>Status</th>
           </tr>
         </thead>
@@ -11866,8 +11957,8 @@ function renderTargets(targets) {
           <td>${escapeHtml(sources)}</td>
           <td>${escapeHtml(httpSummary)}</td>
           <td>${screenshotLink || '—'}</td>
-          <td>${nucleiBits}</td>
-          <td>${escapeHtml(niktoText)}</td>
+          ${currentUserIsAdmin ? `<td>${nucleiBits}</td>
+          <td>${escapeHtml(niktoText)}</td>` : ''}
         </tr>
       `;
     }).join('');
@@ -11923,8 +12014,7 @@ function renderTargets(targets) {
               <th>Sources</th>
               <th>HTTP</th>
               <th>Screenshot</th>
-              <th>Nuclei</th>
-              <th>Nikto</th>
+              ${currentUserIsAdmin ? '<th>Nuclei</th><th>Nikto</th>' : ''}
             </tr>
           </thead>
           <tbody>${rows}</tbody>
@@ -12836,8 +12926,8 @@ function buildDetailHtml(domain, sub, info, history) {
     ${httpHtml}
     ${screenshotHtml}
     ${urlsHtml}
-    ${nucleiHtml}
-    ${niktoHtml}
+    ${currentUserIsAdmin ? nucleiHtml : ''}
+    ${currentUserIsAdmin ? niktoHtml : ''}
     ${timelineHtml}
   `;
 }
@@ -13157,7 +13247,7 @@ function renderReports(targets) {
     }
     
     // Severity filter
-    if (filters.maxSeverity !== 'all') {
+    if (currentUserIsAdmin && filters.maxSeverity !== 'all') {
       const stats = computeReportStats(info || {});
       const severity = stats.maxSeverity || 'NONE';
       const severityLevels = ['NONE', 'INFO', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
@@ -13167,7 +13257,7 @@ function renderReports(targets) {
     }
     
     // Has findings filter
-    if (filters.hasFindings) {
+    if (currentUserIsAdmin && filters.hasFindings) {
       const stats = computeReportStats(info || {});
       if (stats.nuclei === 0 && stats.nikto === 0) return false;
     }
@@ -13220,12 +13310,12 @@ function renderReports(targets) {
       <div class="report-nav-card" data-report-domain="${escapeHtml(domain)}">
         <div class="domain-row">
           <div class="domain">${escapeHtml(domain)}</div>
-          ${severityFlag}
+          ${currentUserIsAdmin ? severityFlag : ''}
         </div>
         <div class="meta">
           <span>Subs <span class="stat">${stats.subdomains}</span></span>
           <span>HTTP <span class="stat">${stats.http}</span></span>
-          <span>Findings <span class="stat">${stats.nuclei + stats.nikto}</span></span>
+          ${currentUserIsAdmin ? `<span>Findings <span class="stat">${stats.nuclei + stats.nikto}</span></span>` : ''}
         </div>
         ${badge}
         ${completedAtText}
@@ -13249,6 +13339,7 @@ function renderReports(targets) {
             <option value="complete" ${filters.status === 'complete' ? 'selected' : ''}>Complete</option>
           </select>
         </div>
+        ${currentUserIsAdmin ? `
         <div>
           <label style="font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px;">Min Severity</label>
           <select id="report-severity-filter" style="width: 100%; padding: 8px; border-radius: 8px; border: 1px solid #1f2937; background: #0b152c; color: var(--text);">
@@ -13260,11 +13351,12 @@ function renderReports(targets) {
             <option value="CRITICAL" ${filters.maxSeverity === 'CRITICAL' ? 'selected' : ''}>Critical</option>
           </select>
         </div>
+        ` : ''}
         <div style="display: flex; flex-direction: column; gap: 8px; justify-content: center;">
-          <label style="font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
+          ${currentUserIsAdmin ? `<label style="font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="report-has-findings" ${filters.hasFindings ? 'checked' : ''}>
             Has Findings
-          </label>
+          </label>` : ''}
           <label style="font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="report-has-screenshots" ${filters.hasScreenshots ? 'checked' : ''}>
             Has Screenshots
@@ -13619,13 +13711,13 @@ async function renderReportDetail(domain) {
             <td data-sort-value="${escapeHtml((row.title || '').toLowerCase())}">${escapeHtml(row.title || '—')}</td>
             <td data-sort-value="${escapeHtml((row.server || '').toLowerCase())}">${escapeHtml(row.server || '—')}</td>
             <td data-sort-value="${row.screenshot ? '1' : '0'}">${screenshotLink}</td>
-            <td data-sort-value="${row.nucleiCount}">${row.nucleiCount ? `${row.nucleiCount} findings` : '—'}</td>
-            <td data-sort-value="${row.niktoCount}">${row.niktoCount ? `${row.niktoCount} findings` : '—'}</td>
+            ${currentUserIsAdmin ? `<td data-sort-value="${row.nucleiCount}">${row.nucleiCount ? `${row.nucleiCount} findings` : '—'}</td>
+            <td data-sort-value="${row.niktoCount}">${row.niktoCount ? `${row.niktoCount} findings` : '—'}</td>` : ''}
             <td data-sort-value="${escapeHtml((row.sources || []).join(', ').toLowerCase())}">${escapeHtml((row.sources || []).join(', ')) || '—'}</td>
           </tr>
         `;
       }).join('')
-    : '<tr><td colspan="8">No subdomains collected yet.</td></tr>';
+    : `<tr><td colspan="${currentUserIsAdmin ? 8 : 6}">No subdomains collected yet.</td></tr>`;
   const nucleiRows = buildNucleiRows(info);
   const nucleiSeverities = Array.from(new Set(nucleiRows.map(row => row.severity))).sort();
   const nucleiFilters = nucleiSeverities.length
@@ -13672,30 +13764,30 @@ async function renderReportDetail(domain) {
         <div class="label">HTTP entries</div>
         <div class="value">${stats.http}</div>
       </div>
-      <div class="report-stat">
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Nuclei findings</div>
         <div class="value">${stats.nuclei}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Nikto findings</div>
         <div class="value">${stats.nikto}</div>
-      </div>
+      </div>` : ''}
       <div class="report-stat">
         <div class="label">Screenshots</div>
         <div class="value">${stats.screenshots}</div>
       </div>
-      <div class="report-stat">
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Max severity (Overall)</div>
         <div class="value">${maxSeverityFlag}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Highest Nuclei</div>
         <div class="value">${maxNucleiSeverityFlag}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Highest Nikto</div>
         <div class="value">${maxNiktoSeverityFlag}</div>
-      </div>
+      </div>` : ''}
     </div>
     <div class="report-stats-grid">
       <div class="report-stat">
@@ -13710,14 +13802,14 @@ async function renderReportDetail(domain) {
         <div class="label">Pending screenshots</div>
         <div class="value">${stats.pending_screenshots}</div>
       </div>
-      <div class="report-stat">
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Pending nuclei</div>
         <div class="value">${stats.pending_nuclei}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Pending nikto</div>
         <div class="value">${stats.pending_nikto}</div>
-      </div>
+      </div>` : ''}
     </div>
     <div class="step-checklist">
       ${buildStepChecklist(info)}
@@ -13776,8 +13868,8 @@ async function renderReportDetail(domain) {
             <th data-sort-key="title">Title</th>
             <th data-sort-key="server">Server</th>
             <th data-sort-key="screenshot" data-sort-type="number">Screenshot</th>
-            <th data-sort-key="nuclei" data-sort-type="number">Nuclei</th>
-            <th data-sort-key="nikto" data-sort-type="number">Nikto</th>
+            ${currentUserIsAdmin ? `<th data-sort-key="nuclei" data-sort-type="number">Nuclei</th>
+            <th data-sort-key="nikto" data-sort-type="number">Nikto</th>` : ''}
             <th data-sort-key="sources">Sources</th>
           </tr>
         </thead>
@@ -13787,7 +13879,7 @@ async function renderReportDetail(domain) {
     <div class="table-pagination" id="${subPaginationId}"></div>
     <p class="report-table-note">Click a subdomain to explore its detailed timeline.</p>
   `;
-  const nucleiContent = nucleiRows.length ? `
+  const nucleiContent = !currentUserIsAdmin ? '' : nucleiRows.length ? `
     ${nucleiRows.length ? `<div class="filter-bar" data-nuclei-filter><div class="filter-group">${nucleiFilters}</div></div>` : ''}
     <div class="table-wrapper">
       <table class="targets-table" id="nuclei-table">
@@ -13805,7 +13897,7 @@ async function renderReportDetail(domain) {
     </div>
     <div class="table-pagination" id="${nucleiPaginationId}"></div>
   ` : '<p class="muted">No nuclei findings recorded.</p>';
-  const niktoContent = niktoRows.length ? `
+  const niktoContent = !currentUserIsAdmin ? '' : niktoRows.length ? `
     ${niktoRows.length ? `<div class="filter-bar" data-nikto-filter><div class="filter-group">${niktoFilters}</div></div>` : ''}
     <div class="table-wrapper">
       <table class="targets-table" id="nikto-table">
@@ -13921,17 +14013,21 @@ async function renderReportDetail(domain) {
     ${renderCollapsibleSection('overview', 'Overview', overviewBody, true)}
     ${renderCollapsibleSection('subdomains', subdomainsTitle, subdomainsBody, true)}
     ${endpoints.length > 0 ? renderCollapsibleSection('endpoints', endpointsTitle, endpointsBody, false) : ''}
-    ${renderCollapsibleSection('nuclei', nucleiTitle, nucleiContent, nucleiRows.length > 0)}
+    ${currentUserIsAdmin ? renderCollapsibleSection('nuclei', nucleiTitle, nucleiContent, nucleiRows.length > 0) : ''}
     ${renderCollapsibleSection('jsscan', jsScanTitle, jsScanBody, jsSecrets.length > 0)}
-    ${renderCollapsibleSection('nikto', niktoTitle, niktoContent, false)}
+    ${currentUserIsAdmin ? renderCollapsibleSection('nikto', niktoTitle, niktoContent, false) : ''}
     ${renderCollapsibleSection('commands', 'Command History', commandsBody, false)}
   `;
   makeSortable(detail.querySelector('#subdomains-table'));
-  makeSortable(detail.querySelector('#nuclei-table'));
-  makeSortable(detail.querySelector('#nikto-table'));
+  if (currentUserIsAdmin) {
+    makeSortable(detail.querySelector('#nuclei-table'));
+    makeSortable(detail.querySelector('#nikto-table'));
+  }
   initPagination(detail.querySelector('#subdomains-table'), detail.querySelector('#' + subPaginationId), DEFAULT_PAGE_SIZE);
-  initPagination(detail.querySelector('#nuclei-table'), detail.querySelector('#' + nucleiPaginationId), DEFAULT_PAGE_SIZE);
-  initPagination(detail.querySelector('#nikto-table'), detail.querySelector('#' + niktoPaginationId), DEFAULT_PAGE_SIZE);
+  if (currentUserIsAdmin) {
+    initPagination(detail.querySelector('#nuclei-table'), detail.querySelector('#' + nucleiPaginationId), DEFAULT_PAGE_SIZE);
+    initPagination(detail.querySelector('#nikto-table'), detail.querySelector('#' + niktoPaginationId), DEFAULT_PAGE_SIZE);
+  }
   if (endpoints.length > 0) {
     initPagination(detail.querySelector('#endpoints-table'), detail.querySelector('#endpoints-pagination'), DEFAULT_PAGE_SIZE);
     attachEndpointFilter(detail);
@@ -13980,8 +14076,10 @@ async function renderReportDetail(domain) {
     });
   }
   attachSubdomainFilters(detail);
-  attachSeverityFilter(detail.querySelector('[data-nuclei-filter]'), detail.querySelector('#nuclei-table'));
-  attachSeverityFilter(detail.querySelector('[data-nikto-filter]'), detail.querySelector('#nikto-table'));
+  if (currentUserIsAdmin) {
+    attachSeverityFilter(detail.querySelector('[data-nuclei-filter]'), detail.querySelector('#nuclei-table'));
+    attachSeverityFilter(detail.querySelector('[data-nikto-filter]'), detail.querySelector('#nikto-table'));
+  }
   
   // Wire up per-report subdomain export buttons
   const exportTxtBtn = detail.querySelector('#report-detail-export-txt');
@@ -15835,10 +15933,13 @@ def snapshot_workers() -> Dict[str, Any]:
     }
 
 
-def build_targets_csv(state: Dict[str, Any]) -> bytes:
+def build_targets_csv(state: Dict[str, Any], include_vulns: bool = True) -> bytes:
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["domain", "subdomains", "http_entries", "nuclei_findings", "nikto_findings", "screenshots"])
+    if include_vulns:
+        writer.writerow(["domain", "subdomains", "http_entries", "nuclei_findings", "nikto_findings", "screenshots"])
+    else:
+        writer.writerow(["domain", "subdomains", "http_entries", "screenshots"])
     targets = state.get("targets", {})
     for domain, info in sorted(targets.items()):
         subs = info.get("subdomains", {})
@@ -15847,7 +15948,10 @@ def build_targets_csv(state: Dict[str, Any]) -> bytes:
         nuclei_count = sum(len(data.get("nuclei") or []) for data in subs.values())
         nikto_count = sum(len(data.get("nikto") or []) for data in subs.values())
         screenshot_count = sum(1 for data in subs.values() if data.get("screenshot"))
-        writer.writerow([domain, len(sub_keys), http_count, nuclei_count, nikto_count, screenshot_count])
+        if include_vulns:
+            writer.writerow([domain, len(sub_keys), http_count, nuclei_count, nikto_count, screenshot_count])
+        else:
+            writer.writerow([domain, len(sub_keys), http_count, screenshot_count])
     return output.getvalue().encode("utf-8")
 
 
@@ -15973,14 +16077,17 @@ def export_subdomains_txt(state: Dict[str, Any], filters: Dict[str, Any]) -> byt
     return "\n".join(unique_subdomains).encode("utf-8")
 
 
-def export_subdomains_csv(state: Dict[str, Any], filters: Dict[str, Any]) -> bytes:
+def export_subdomains_csv(state: Dict[str, Any], filters: Dict[str, Any], include_vulns: bool = True) -> bytes:
     """Export subdomains as CSV with details, respecting filters."""
     filtered_domains = filter_domains_by_criteria(state, filters)
     targets = state.get("targets", {})
     
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["subdomain", "parent_domain", "status_code", "title", "server", "has_screenshot", "nuclei_findings", "nikto_findings", "sources"])
+    if include_vulns:
+        writer.writerow(["subdomain", "parent_domain", "status_code", "title", "server", "has_screenshot", "nuclei_findings", "nikto_findings", "sources"])
+    else:
+        writer.writerow(["subdomain", "parent_domain", "status_code", "title", "server", "has_screenshot", "sources"])
     
     for domain in sorted(filtered_domains):
         info = targets.get(domain, {})
@@ -15999,7 +16106,10 @@ def export_subdomains_csv(state: Dict[str, Any], filters: Dict[str, Any]) -> byt
             nikto_count = len(sub_data.get("nikto", []))
             sources = ", ".join(sub_data.get("sources", []))
             
-            writer.writerow([subdomain, domain, status_code, title, server, has_screenshot, nuclei_count, nikto_count, sources])
+            if include_vulns:
+                writer.writerow([subdomain, domain, status_code, title, server, has_screenshot, nuclei_count, nikto_count, sources])
+            else:
+                writer.writerow([subdomain, domain, status_code, title, server, has_screenshot, sources])
     
     return output.getvalue().encode("utf-8")
 
@@ -17243,8 +17353,21 @@ function refreshPagination(table, state, pagerEl) {{
   `;
 }}
 
+// Staff-only vuln UI: members get the stripped API payload; hide the empty shells too.
+let isAdmin = false;
+async function loadAdminFlag() {{
+  try {{
+    const resp = await fetch('/api/auth/user');
+    const data = await resp.json();
+    isAdmin = !!(data.success && data.user && data.user.is_admin);
+  }} catch (_) {{
+    isAdmin = false;
+  }}
+}}
+
 async function loadDomainDetail() {{
   try {{
+    await loadAdminFlag();
     const resp = await fetch(`/api/domain/${{encodeURIComponent(domain)}}`);
     if (!resp.ok) throw new Error('Failed to load domain data');
     const data = await resp.json();
@@ -17311,6 +17434,7 @@ function renderDomainDetail(info) {{
         <div class="label">Screenshots</div>
         <div class="value">${{screenshotCount}}</div>
       </div>
+      ${{isAdmin ? `
       <div class="stat-card">
         <div class="label">Nuclei Findings</div>
         <div class="value">${{nucleiCount}}</div>
@@ -17323,6 +17447,7 @@ function renderDomainDetail(info) {{
         <div class="label">Max Severity</div>
         <div class="value"><span class="severity-pill ${{maxSeverity}}">${{maxSeverity}}</span></div>
       </div>
+      ` : ''}}
       <div class="stat-card">
         <div class="label">Progress</div>
         <div class="value">${{progress}}%</div>
@@ -17389,7 +17514,7 @@ function renderDomainDetail(info) {{
             <th>Status</th>
             <th>HTTP Status</th>
             <th>Title</th>
-            <th>Findings</th>
+            ${{isAdmin ? '<th>Findings</th>' : ''}}
           </tr>
         </thead>
         <tbody>
@@ -17419,7 +17544,7 @@ function renderDomainDetail(info) {{
         <td>${{interestingBadge}}</td>
         <td>${{httpx.status_code || '—'}}</td>
         <td>${{escapeHtml(httpx.title || '—')}}</td>
-        <td>${{findings > 0 ? findings + ' findings' : '—'}}</td>
+        ${{isAdmin ? `<td>${{findings > 0 ? findings + ' findings' : '—'}}</td>` : ''}}
       </tr>
     `;
   }});
@@ -17605,8 +17730,21 @@ function fmtTime(iso) {{
   }}
 }}
 
+// Staff-only vuln UI: members get the stripped API payload; hide the empty shells too.
+let isAdmin = false;
+async function loadAdminFlag() {{
+  try {{
+    const resp = await fetch('/api/auth/user');
+    const data = await resp.json();
+    isAdmin = !!(data.success && data.user && data.user.is_admin);
+  }} catch (_) {{
+    isAdmin = false;
+  }}
+}}
+
 async function loadSubdomainDetail() {{
   try {{
+    await loadAdminFlag();
     const resp = await fetch(`/api/subdomain/${{encodeURIComponent(domain)}}/${{encodeURIComponent(subdomain)}}`);
     if (!resp.ok) throw new Error('Failed to load subdomain data');
     const data = await resp.json();
@@ -17708,74 +17846,77 @@ function renderSubdomainDetail(info, history, endpoints, flags) {{
     </div>
   `;
   
-  // Nuclei section
-  html += `<div class="section"><h2>Nuclei Findings (${{nuclei.length}})</h2>`;
-  if (nuclei.length) {{
-    html += `
-      <table>
-        <thead>
-          <tr>
-            <th>Severity</th>
-            <th>Template</th>
-            <th>Name</th>
-            <th>Matched At</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${{nuclei.map(finding => {{
-            const severity = (finding.severity || 'INFO').toUpperCase();
-            const templateId = finding.template_id || finding['template-id'] || 'N/A';
-            const name = finding.name || '';
-            const matchedAt = finding.matched_at || finding['matched-at'] || finding.url || '';
-            return `
-              <tr>
-                <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
-                <td>${{escapeHtml(templateId)}}</td>
-                <td>${{escapeHtml(name)}}</td>
-                <td>${{escapeHtml(matchedAt)}}</td>
-              </tr>
-            `;
-          }}).join('')}}
-        </tbody>
-      </table>
-    `;
-  }} else {{
-    html += '<p class="muted">No Nuclei findings</p>';
-  }}
-  html += '</div>';
+  if (isAdmin) {{
+    // Nuclei section
+    html += `<div class="section"><h2>Nuclei Findings (${{nuclei.length}})</h2>`;
+    if (nuclei.length) {{
+      html += `
+        <table>
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Template</th>
+              <th>Name</th>
+              <th>Matched At</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${{nuclei.map(finding => {{
+              const severity = (finding.severity || 'INFO').toUpperCase();
+              const templateId = finding.template_id || finding['template-id'] || 'N/A';
+              const name = finding.name || '';
+              const matchedAt = finding.matched_at || finding['matched-at'] || finding.url || '';
+              return `
+                <tr>
+                  <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
+                  <td>${{escapeHtml(templateId)}}</td>
+                  <td>${{escapeHtml(name)}}</td>
+                  <td>${{escapeHtml(matchedAt)}}</td>
+                </tr>
+              `;
+            }}).join('')}}
+          </tbody>
+        </table>
+      `;
+    }} else {{
+      html += '<p class="muted">No Nuclei findings</p>';
+    }}
+    html += '</div>';
   
-  // Nikto section
-  html += `<div class="section"><h2>Nikto Findings (${{nikto.length}})</h2>`;
-  if (nikto.length) {{
-    html += `
-      <table>
-        <thead>
-          <tr>
-            <th>Severity</th>
-            <th>Message</th>
-            <th>Reference</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${{nikto.map(finding => {{
-            const severity = ((finding.severity || finding.risk) || 'INFO').toUpperCase();
-            const message = finding.msg || finding.description || finding.raw || '';
-            const reference = finding.uri || (finding.osvdb ? `OSVDB-${{finding.osvdb}}` : '') || '—';
-            return `
-              <tr>
-                <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
-                <td>${{escapeHtml(message)}}</td>
-                <td>${{escapeHtml(reference)}}</td>
-              </tr>
-            `;
-          }}).join('')}}
-        </tbody>
-      </table>
-    `;
-  }} else {{
-    html += '<p class="muted">No Nikto findings</p>';
+    // Nikto section
+    html += `<div class="section"><h2>Nikto Findings (${{nikto.length}})</h2>`;
+    if (nikto.length) {{
+      html += `
+        <table>
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Message</th>
+              <th>Reference</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${{nikto.map(finding => {{
+              const severity = ((finding.severity || finding.risk) || 'INFO').toUpperCase();
+              const message = finding.msg || finding.description || finding.raw || '';
+              const reference = finding.uri || (finding.osvdb ? `OSVDB-${{finding.osvdb}}` : '') || '—';
+              return `
+                <tr>
+                  <td><span class="severity-pill ${{severity}}">${{escapeHtml(severity)}}</span></td>
+                  <td>${{escapeHtml(message)}}</td>
+                  <td>${{escapeHtml(reference)}}</td>
+                </tr>
+              `;
+            }}).join('')}}
+          </tbody>
+        </table>
+      `;
+    }} else {{
+      html += '<p class="muted">No Nikto findings</p>';
+    }}
+    html += '</div>';
+  
   }}
-  html += '</div>';
   
   // Discovered URLs/Endpoints section
   html += `
@@ -18316,8 +18457,15 @@ AGENT_API_SCOPES: List[str] = [
 
 # Scopes a non-admin UI session implicitly carries (admins get everything).
 AGENT_SESSION_SCOPES: List[str] = [
-    "programs:read", "programs:write", "scan:run", "assets:read", "findings:read",
+    "programs:read", "programs:write", "scan:run", "assets:read",
 ]
+
+
+def agent_principal_can_see_vulns(principal: Optional[Dict[str, Any]]) -> bool:
+    """API keys (the machine interface) and admin sessions see nuclei/nikto; member sessions do not."""
+    if not principal:
+        return False
+    return principal.get("type") == "api_key" or bool(principal.get("is_admin"))
 
 AGENT_KEY_PREFIX = "rcc"
 SEVERITY_ORDER = ["critical", "high", "medium", "low", "info", "unknown"]
@@ -18955,7 +19103,7 @@ def _program_targets_from_state(program: Dict[str, Any], state: Dict[str, Any]) 
     return {root: targets[root] for root in roots if root in targets}
 
 
-def program_status(program: Dict[str, Any]) -> Dict[str, Any]:
+def program_status(program: Dict[str, Any], include_vulns: bool = True) -> Dict[str, Any]:
     """Per-root pipeline progress plus aggregate coverage for the whole program."""
     state = load_state()
     roots = program_root_targets(program)
@@ -18984,6 +19132,8 @@ def program_status(program: Dict[str, Any]) -> Dict[str, Any]:
         findings = 0
         for entry in subs.values():
             if not isinstance(entry, dict):
+                continue
+            if not include_vulns:
                 continue
             for finding in (entry.get("nuclei") or []):
                 severity_totals[_normalize_severity(finding.get("severity"))] += 1
@@ -19048,7 +19198,8 @@ def _paginate(items: List[Any], page: int, per_page: int) -> Tuple[List[Any], Di
     }
 
 
-def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> List[Dict[str, Any]]:
+def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any],
+                           include_vulns: bool = True) -> List[Dict[str, Any]]:
     """
     Flatten every discovered host for a program into agent-friendly records.
     Out-of-scope hosts are excluded unless explicitly requested.
@@ -19060,7 +19211,7 @@ def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> 
     include_out = bool_from_value(filters.get("include_out_of_scope"), False)
     live_only = bool_from_value(filters.get("live_only"), False)
     interesting_only = bool_from_value(filters.get("interesting_only"), False)
-    with_findings = bool_from_value(filters.get("with_findings"), False)
+    with_findings = include_vulns and bool_from_value(filters.get("with_findings"), False)
     search = str(filters.get("search") or "").strip().lower()
     status_filter = str(filters.get("status_code") or "").strip()
 
@@ -19073,8 +19224,8 @@ def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> 
             if not verdict["in_scope"] and not include_out:
                 continue
             httpx = entry.get("httpx") or {}
-            nuclei = entry.get("nuclei") or []
-            nikto = entry.get("nikto") or []
+            nuclei = (entry.get("nuclei") or []) if include_vulns else []
+            nikto = (entry.get("nikto") or []) if include_vulns else []
             record = {
                 "host": host,
                 "root": root,
@@ -19109,9 +19260,10 @@ def collect_program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> 
     return assets
 
 
-def program_assets(program: Dict[str, Any], filters: Dict[str, Any]) -> Dict[str, Any]:
+def program_assets(program: Dict[str, Any], filters: Dict[str, Any],
+                   include_vulns: bool = True) -> Dict[str, Any]:
     """Paginated view over collect_program_assets()."""
-    assets = collect_program_assets(program, filters)
+    assets = collect_program_assets(program, filters, include_vulns=include_vulns)
     try:
         page = max(1, int(filters.get("page") or 1))
     except (TypeError, ValueError):
@@ -19710,8 +19862,10 @@ form.addEventListener('submit', async (e) => {
             elif sub[:1] in (["findings"], ["surface"]):
                 scope_needed = "findings:read"
 
-            if not self._agent_authorize(scope_needed, program_id=program_id):
+            principal = self._agent_authorize(scope_needed, program_id=program_id)
+            if not principal:
                 return
+            include_vulns = agent_principal_can_see_vulns(principal)
             program = self._agent_program_or_404(program_id)
             if not program:
                 return
@@ -19731,10 +19885,10 @@ form.addEventListener('submit', async (e) => {
                 })
                 return
             if sub == ["status"]:
-                self._send_json({"success": True, **program_status(program)})
+                self._send_json({"success": True, **program_status(program, include_vulns=include_vulns)})
                 return
             if sub == ["assets"]:
-                self._send_json({"success": True, **program_assets(program, params)})
+                self._send_json({"success": True, **program_assets(program, params, include_vulns=include_vulns)})
                 return
             if sub == ["endpoints"]:
                 self._send_json({"success": True, **program_endpoints(program, params)})
@@ -19934,6 +20088,8 @@ form.addEventListener('submit', async (e) => {
                 if not target:
                     self._send_json({"success": False, "message": "Domain not found"}, status=HTTPStatus.NOT_FOUND)
                     return
+                if not viewer_can_see_vulns(self._get_current_user()):
+                    target = strip_target_vulns(target)
                 self._send_json({
                     "success": True,
                     "domain": domain,
@@ -19955,6 +20111,8 @@ form.addEventListener('submit', async (e) => {
                     self._send_json({"success": False, "message": "Subdomain not found"}, status=HTTPStatus.NOT_FOUND)
                     return
                 sub_data = target["subdomains"][subdomain]
+                if not viewer_can_see_vulns(self._get_current_user()):
+                    sub_data = strip_subdomain_vulns(sub_data)
                 # Include domain-level endpoints that might be relevant to this subdomain
                 domain_endpoints = target.get("endpoints", [])
                 # Filter endpoints that contain this subdomain
@@ -19965,6 +20123,8 @@ form.addEventListener('submit', async (e) => {
                     history = load_domain_history(domain, limit=500)
                 except Exception:
                     history = []
+                if not viewer_can_see_vulns(self._get_current_user()):
+                    history = strip_history_vulns(history)
                 self._send_json({
                     "success": True,
                     "domain": domain,
@@ -20039,8 +20199,14 @@ form.addEventListener('submit', async (e) => {
                     per_page = None
             
             # Get cached payload with ETag (pagination not cached - would explode cache)
+            can_see_vulns = viewer_can_see_vulns(self._get_current_user())
             if per_page is None:
                 etag, payload = get_cached_state_payload(full=full)
+                if not can_see_vulns:
+                    # Members get a stripped copy (never strip the cached object) and a
+                    # viewer-specific ETag so they can't 304-match the admin payload.
+                    payload = strip_state_payload_vulns(payload)
+                    etag = etag + ":member"
                 
                 # Check If-None-Match header for conditional requests
                 client_etag = self.headers.get("If-None-Match")
@@ -20056,6 +20222,8 @@ form.addEventListener('submit', async (e) => {
                     payload = build_state_payload_paginated(page=page, per_page=per_page, full=True)
                 else:
                     payload = build_state_payload_paginated(page=page, per_page=per_page, full=False)
+                if not can_see_vulns:
+                    payload = strip_state_payload_vulns(payload)
                 etag = None
             
             # Return payload with ETag header (if not paginated)
@@ -20227,6 +20395,12 @@ form.addEventListener('submit', async (e) => {
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
             
+            # Raw nuclei/nikto output is staff-only. Decide on the RESOLVED filename so
+            # prefix tricks like httpx_/../nuclei_x.json cannot slip past; httpx/ffuf stay open.
+            if requested.name.lower().startswith(("nuclei_", "nikto_")) and not viewer_can_see_vulns(self._get_current_user()):
+                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
+                return
+            
             if not requested.exists() or not requested.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
@@ -20263,6 +20437,8 @@ form.addEventListener('submit', async (e) => {
             except RuntimeError as exc:
                 self._send_json({"success": False, "message": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            if not viewer_can_see_vulns(self._get_current_user()):
+                events = strip_history_vulns(events)
             commands = [evt for evt in events if str(evt.get("text", "")).lstrip().startswith("$")]
             payload = {"domain": domain, "commands": commands[-limit:]}
             self._send_json(payload)
@@ -20281,10 +20457,15 @@ form.addEventListener('submit', async (e) => {
             except RuntimeError as exc:
                 self._send_json({"success": False, "message": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            if not viewer_can_see_vulns(self._get_current_user()):
+                events = strip_history_vulns(events)
             self._send_json({"domain": domain, "events": events})
             return
         if self.path == "/api/export/state":
-            data = json.dumps(public_state(load_state()), indent=2).encode("utf-8")
+            export_payload = public_state(load_state())
+            if not viewer_can_see_vulns(self._get_current_user()):
+                export_payload = strip_state_payload_vulns(export_payload)
+            data = json.dumps(export_payload, indent=2).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -20293,7 +20474,7 @@ form.addEventListener('submit', async (e) => {
             self.wfile.write(data)
             return
         if self.path == "/api/export/csv":
-            data = build_targets_csv(load_state())
+            data = build_targets_csv(load_state(), include_vulns=viewer_can_see_vulns(self._get_current_user()))
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/csv")
             self.send_header("Content-Length", str(len(data)))
@@ -20324,7 +20505,10 @@ form.addEventListener('submit', async (e) => {
                 content_type = "text/plain"
                 filename = "subdomains.txt"
             elif self.path.startswith("/api/export/subdomains/csv"):
-                data = export_subdomains_csv(load_state(), filters)
+                data = export_subdomains_csv(
+                    load_state(), filters,
+                    include_vulns=viewer_can_see_vulns(self._get_current_user()),
+                )
                 content_type = "text/csv"
                 filename = "subdomains.csv"
             else:
@@ -20340,6 +20524,8 @@ form.addEventListener('submit', async (e) => {
             return
         # Database viewer: list all tables with row counts
         if self.path == "/api/db/tables":
+            if not self._require_admin():
+                return
             try:
                 db = get_db()
                 with DB_LOCK:
@@ -20363,6 +20549,8 @@ form.addEventListener('submit', async (e) => {
 
         # Database viewer: fetch rows from a specific table
         if self.path.startswith("/api/db/table/"):
+            if not self._require_admin():
+                return
             parsed = urlparse(self.path)
             table_name = unquote(parsed.path[len("/api/db/table/"):]).strip()
             # Validate table name: only allow safe identifiers (letters, digits, underscore).
