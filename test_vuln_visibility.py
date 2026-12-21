@@ -221,7 +221,7 @@ def http():
             return resp.status, resp.read().decode("utf-8")
 
     yield type("Client", (), {"call": staticmethod(call), "raw": staticmethod(raw),
-                              "admin": admin, "member": member})
+                              "admin": admin, "member": member, "base": base})
 
     server.shutdown()
     with main.JOB_LOCK:
@@ -488,3 +488,27 @@ def test_results_httpx_ok_for_member(http):
     _raw_result_files()
     status, _, _ = http.call("/results/httpx_x.json", http.member)
     assert status == 200
+
+
+def _bypass_status(http, path):
+    (main.DATA_DIR / "nuclei_x.json").write_text('{"secret": "NUCLEI-SECRET"}')
+    (main.DATA_DIR / "nikto_x.json").write_text('{"secret": "NIKTO-SECRET"}')
+    req = urllib.request.Request(http.base + path, method="GET")
+    req.add_header("Cookie", f"session_token={http.member}")
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+
+
+@pytest.mark.parametrize("path", [
+    "/results/httpx_/../nuclei_x.json",
+    "/results/httpx_/%2e%2e/nuclei_x.json",
+    "/results/httpx_%2f%2e%2e%2fnuclei_x.json",
+    "/results/ffuf_/../nikto_x.json",
+])
+def test_results_prefix_traversal_bypass_blocked_for_member(http, path):
+    status, body = _bypass_status(http, path)
+    assert status in (403, 404)
+    assert "SECRET" not in body

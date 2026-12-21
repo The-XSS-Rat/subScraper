@@ -20317,11 +20317,6 @@ form.addEventListener('submit', async (e) => {
                 self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
                 return
             
-            # Raw nuclei/nikto output is staff-only; httpx/ffuf stay available to members.
-            if rel_path.startswith(("nuclei_", "nikto_")) and not viewer_can_see_vulns(self._get_current_user()):
-                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
-                return
-            
             requested = (DATA_DIR / rel_path).resolve()
             base = DATA_DIR.resolve()
             try:
@@ -20333,6 +20328,12 @@ form.addEventListener('submit', async (e) => {
                     raise ValueError("Symlinks not allowed")
             except Exception:
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            
+            # Raw nuclei/nikto output is staff-only. Decide on the RESOLVED filename so
+            # prefix tricks like httpx_/../nuclei_x.json cannot slip past; httpx/ffuf stay open.
+            if requested.name.startswith(("nuclei_", "nikto_")) and not viewer_can_see_vulns(self._get_current_user()):
+                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
                 return
             
             if not requested.exists() or not requested.is_file():
