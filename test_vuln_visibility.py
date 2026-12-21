@@ -176,6 +176,11 @@ def http():
     sub["nuclei"] = [{"template_id": "jenkins-panel", "severity": "high"}]
     sub["nikto"] = [{"msg": "Directory indexing found"}]
     main.save_state(state)
+    for src, text in (("nuclei", "[high] jenkins-panel"), ("nikto", "+ OSVDB-3092"),
+                      ("NUCLEI stderr", "nuclei warn"), ("nikto stderr", "nikto warn"),
+                      ("httpx", "200 admin"), ("amass", "found admin")):
+        main.append_domain_history(_DOMAIN, {"source": src, "text": text})
+    main.flush_domain_history()
     try:
         main.invalidate_state_cache()
     except Exception:
@@ -295,3 +300,52 @@ def test_subdomain_api_member_stripped_admin_full(http):
 
     _, admin, _ = http.call(f"/api/subdomain/{_DOMAIN}/{_SUB}", http.admin)
     assert admin["data"]["nuclei"] and admin["data"]["nikto"]
+
+
+def test_strip_history_vulns_drops_only_scanner_sources():
+    events = [
+        {"source": "nuclei", "text": "a"}, {"source": "NUCLEI stderr", "text": "b"},
+        {"source": "nikto", "text": "c"}, {"source": "nikto stderr", "text": "d"},
+        {"source": "httpx", "text": "e"}, {"source": "amass", "text": "f"},
+        {"text": "no source"}, "junk", None,
+    ]
+    kept = main.strip_history_vulns(events)
+    assert [e["text"] for e in kept if isinstance(e, dict)] == ["e", "f", "no source"]
+    assert len(events) == 9
+    assert main.strip_history_vulns(None) is None
+
+
+def _sources(events):
+    return {e["source"] for e in events}
+
+
+_VULN_SOURCES = {"nuclei", "nikto", "NUCLEI stderr", "nikto stderr"}
+
+
+def test_subdomain_api_history_stripped_for_member_full_for_admin(http):
+    _, member, _ = http.call(f"/api/subdomain/{_DOMAIN}/{_SUB}", http.member)
+    src = _sources(member["history"])
+    assert {"httpx", "amass"} <= src
+    assert not (src & _VULN_SOURCES)
+
+    _, admin, _ = http.call(f"/api/subdomain/{_DOMAIN}/{_SUB}", http.admin)
+    assert _VULN_SOURCES <= _sources(admin["history"])
+
+
+def test_history_route_stripped_for_member_full_for_admin(http):
+    _, member, _ = http.call(f"/api/history?domain={_DOMAIN}", http.member)
+    src = _sources(member["events"])
+    assert {"httpx", "amass"} <= src
+    assert not (src & _VULN_SOURCES)
+
+    _, admin, _ = http.call(f"/api/history?domain={_DOMAIN}", http.admin)
+    assert _VULN_SOURCES <= _sources(admin["events"])
+
+
+def test_history_commands_route_stripped_for_member(http):
+    main.append_domain_history(_DOMAIN, {"source": "nuclei", "text": "$ nuclei -u x"})
+    main.append_domain_history(_DOMAIN, {"source": "httpx", "text": "$ httpx -u x"})
+    _, member, _ = http.call(f"/api/history/commands?domain={_DOMAIN}", http.member)
+    assert _sources(member["commands"]) == {"httpx"}
+    _, admin, _ = http.call(f"/api/history/commands?domain={_DOMAIN}", http.admin)
+    assert {"nuclei", "httpx"} <= _sources(admin["commands"])

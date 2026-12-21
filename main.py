@@ -3910,6 +3910,27 @@ def strip_subdomain_vulns(entry: Dict[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in entry.items() if key not in VULN_SCANNER_KEYS}
 
 
+def _history_source_is_vuln(event: Any) -> bool:
+    """True when a history event came from nuclei or nikto.
+
+    Sources are the pipeline step ("nuclei", "nikto") or "<tool> stderr" variants
+    (stderr is upper-cased for steps, e.g. "NUCLEI stderr"), so match the first word.
+    """
+    if not isinstance(event, dict):
+        return False
+    words = str(event.get("source") or "").strip().lower().split()
+    if not words:
+        return False
+    return words[0].rsplit("/", 1)[-1] in VULN_SCANNER_KEYS
+
+
+def strip_history_vulns(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """New list of history events without nuclei/nikto output."""
+    if not isinstance(events, list):
+        return events
+    return [evt for evt in events if not _history_source_is_vuln(evt)]
+
+
 def _strip_subdomains_in_place(target: Dict[str, Any]) -> None:
     subdomains = target.get("subdomains")
     if not isinstance(subdomains, dict):
@@ -20020,6 +20041,8 @@ form.addEventListener('submit', async (e) => {
                     history = load_domain_history(domain, limit=500)
                 except Exception:
                     history = []
+                if not viewer_can_see_vulns(self._get_current_user()):
+                    history = strip_history_vulns(history)
                 self._send_json({
                     "success": True,
                     "domain": domain,
@@ -20326,6 +20349,8 @@ form.addEventListener('submit', async (e) => {
             except RuntimeError as exc:
                 self._send_json({"success": False, "message": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            if not viewer_can_see_vulns(self._get_current_user()):
+                events = strip_history_vulns(events)
             commands = [evt for evt in events if str(evt.get("text", "")).lstrip().startswith("$")]
             payload = {"domain": domain, "commands": commands[-limit:]}
             self._send_json(payload)
@@ -20344,6 +20369,8 @@ form.addEventListener('submit', async (e) => {
             except RuntimeError as exc:
                 self._send_json({"success": False, "message": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            if not viewer_can_see_vulns(self._get_current_user()):
+                events = strip_history_vulns(events)
             self._send_json({"domain": domain, "events": events})
             return
         if self.path == "/api/export/state":
