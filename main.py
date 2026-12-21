@@ -3895,6 +3895,57 @@ def request_dashboard_refresh() -> None:
             _DASHBOARD_THREAD.start()
 
 
+VULN_SCANNER_KEYS = ("nuclei", "nikto")
+
+
+def viewer_can_see_vulns(user: Optional[Dict[str, Any]]) -> bool:
+    """Only staff (admin) users may see nuclei and nikto output."""
+    return isinstance(user, dict) and bool(user.get("is_admin"))
+
+
+def strip_subdomain_vulns(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a shallow copy of one subdomain entry without nuclei/nikto findings."""
+    if not isinstance(entry, dict):
+        return entry
+    return {key: value for key, value in entry.items() if key not in VULN_SCANNER_KEYS}
+
+
+def _strip_subdomains_in_place(target: Dict[str, Any]) -> None:
+    subdomains = target.get("subdomains")
+    if not isinstance(subdomains, dict):
+        return
+    for name, entry in subdomains.items():
+        if isinstance(entry, dict):
+            for key in VULN_SCANNER_KEYS:
+                entry.pop(key, None)
+
+
+def strip_target_vulns(target: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep copy of one target with nuclei/nikto removed from every subdomain."""
+    result = copy.deepcopy(target)
+    if isinstance(result, dict):
+        _strip_subdomains_in_place(result)
+    return result
+
+
+def strip_state_payload_vulns(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep copy of a state payload with nuclei/nikto removed everywhere they appear."""
+    result = copy.deepcopy(payload)
+    if not isinstance(result, dict):
+        return result
+    targets = result.get("targets")
+    if isinstance(targets, dict):
+        for target in targets.values():
+            if isinstance(target, dict):
+                _strip_subdomains_in_place(target)
+    rescans = result.get("recent_rescans")
+    if isinstance(rescans, list):
+        for rescan in rescans:
+            if isinstance(rescan, dict):
+                rescan.pop("nuclei_delta", None)
+    return result
+
+
 def public_state(state: Dict[str, Any]) -> Dict[str, Any]:
     """Drop load_state()'s internal bookkeeping keys before a state is exported."""
     return {key: value for key, value in state.items() if not key.startswith("_")}
