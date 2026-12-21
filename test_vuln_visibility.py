@@ -650,3 +650,20 @@ def test_index_html_guards_report_detail_vuln_ui():
                      ("Highest Nikto", "maxNiktoSeverityFlag")):
         i = html.index(f'<div class="label">{lab}</div>')
         assert html[:i].rstrip().endswith("${currentUserIsAdmin ? `<div class=\"report-stat\">")
+
+
+def test_index_html_guards_report_drilldown_findings_tables():
+    html = main.INDEX_HTML
+    assert "const nucleiContent = !currentUserIsAdmin ? ''" in html
+    assert "const niktoContent = !currentUserIsAdmin ? ''" in html
+    assert "${currentUserIsAdmin ? renderCollapsibleSection('nuclei'" in html
+    assert "${currentUserIsAdmin ? renderCollapsibleSection('nikto'" in html
+    for lab in ("Nuclei findings", "Nikto findings", "Pending nuclei", "Pending nikto"):
+        i = html.index(f'<div class="label">{lab}</div>')
+        assert html[:i].rstrip().endswith("${currentUserIsAdmin ? `<div class=\"report-stat\">")
+    assert "${currentUserIsAdmin ? `<th data-sort-key=\"nuclei\"" in html
+    assert "${currentUserIsAdmin ? `<td data-sort-value=\"${row.nucleiCount}\"" in html
+    assert "colspan=\"${currentUserIsAdmin ? 8 : 6}\"" in html
+    assert "if (currentUserIsAdmin) {\n    makeSortable(detail.querySelector('#nuclei-table'));" in html
+    # subdomains table sort stays unconditional
+    assert "\n  makeSortable(detail.querySelector('#subdomains-table'));" in html

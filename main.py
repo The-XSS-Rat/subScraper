@@ -13701,13 +13701,13 @@ async function renderReportDetail(domain) {
             <td data-sort-value="${escapeHtml((row.title || '').toLowerCase())}">${escapeHtml(row.title || '—')}</td>
             <td data-sort-value="${escapeHtml((row.server || '').toLowerCase())}">${escapeHtml(row.server || '—')}</td>
             <td data-sort-value="${row.screenshot ? '1' : '0'}">${screenshotLink}</td>
-            <td data-sort-value="${row.nucleiCount}">${row.nucleiCount ? `${row.nucleiCount} findings` : '—'}</td>
-            <td data-sort-value="${row.niktoCount}">${row.niktoCount ? `${row.niktoCount} findings` : '—'}</td>
+            ${currentUserIsAdmin ? `<td data-sort-value="${row.nucleiCount}">${row.nucleiCount ? `${row.nucleiCount} findings` : '—'}</td>
+            <td data-sort-value="${row.niktoCount}">${row.niktoCount ? `${row.niktoCount} findings` : '—'}</td>` : ''}
             <td data-sort-value="${escapeHtml((row.sources || []).join(', ').toLowerCase())}">${escapeHtml((row.sources || []).join(', ')) || '—'}</td>
           </tr>
         `;
       }).join('')
-    : '<tr><td colspan="8">No subdomains collected yet.</td></tr>';
+    : `<tr><td colspan="${currentUserIsAdmin ? 8 : 6}">No subdomains collected yet.</td></tr>`;
   const nucleiRows = buildNucleiRows(info);
   const nucleiSeverities = Array.from(new Set(nucleiRows.map(row => row.severity))).sort();
   const nucleiFilters = nucleiSeverities.length
@@ -13754,14 +13754,14 @@ async function renderReportDetail(domain) {
         <div class="label">HTTP entries</div>
         <div class="value">${stats.http}</div>
       </div>
-      <div class="report-stat">
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Nuclei findings</div>
         <div class="value">${stats.nuclei}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Nikto findings</div>
         <div class="value">${stats.nikto}</div>
-      </div>
+      </div>` : ''}
       <div class="report-stat">
         <div class="label">Screenshots</div>
         <div class="value">${stats.screenshots}</div>
@@ -13792,14 +13792,14 @@ async function renderReportDetail(domain) {
         <div class="label">Pending screenshots</div>
         <div class="value">${stats.pending_screenshots}</div>
       </div>
-      <div class="report-stat">
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Pending nuclei</div>
         <div class="value">${stats.pending_nuclei}</div>
-      </div>
-      <div class="report-stat">
+      </div>` : ''}
+      ${currentUserIsAdmin ? `<div class="report-stat">
         <div class="label">Pending nikto</div>
         <div class="value">${stats.pending_nikto}</div>
-      </div>
+      </div>` : ''}
     </div>
     <div class="step-checklist">
       ${buildStepChecklist(info)}
@@ -13858,8 +13858,8 @@ async function renderReportDetail(domain) {
             <th data-sort-key="title">Title</th>
             <th data-sort-key="server">Server</th>
             <th data-sort-key="screenshot" data-sort-type="number">Screenshot</th>
-            <th data-sort-key="nuclei" data-sort-type="number">Nuclei</th>
-            <th data-sort-key="nikto" data-sort-type="number">Nikto</th>
+            ${currentUserIsAdmin ? `<th data-sort-key="nuclei" data-sort-type="number">Nuclei</th>
+            <th data-sort-key="nikto" data-sort-type="number">Nikto</th>` : ''}
             <th data-sort-key="sources">Sources</th>
           </tr>
         </thead>
@@ -13869,7 +13869,7 @@ async function renderReportDetail(domain) {
     <div class="table-pagination" id="${subPaginationId}"></div>
     <p class="report-table-note">Click a subdomain to explore its detailed timeline.</p>
   `;
-  const nucleiContent = nucleiRows.length ? `
+  const nucleiContent = !currentUserIsAdmin ? '' : nucleiRows.length ? `
     ${nucleiRows.length ? `<div class="filter-bar" data-nuclei-filter><div class="filter-group">${nucleiFilters}</div></div>` : ''}
     <div class="table-wrapper">
       <table class="targets-table" id="nuclei-table">
@@ -13887,7 +13887,7 @@ async function renderReportDetail(domain) {
     </div>
     <div class="table-pagination" id="${nucleiPaginationId}"></div>
   ` : '<p class="muted">No nuclei findings recorded.</p>';
-  const niktoContent = niktoRows.length ? `
+  const niktoContent = !currentUserIsAdmin ? '' : niktoRows.length ? `
     ${niktoRows.length ? `<div class="filter-bar" data-nikto-filter><div class="filter-group">${niktoFilters}</div></div>` : ''}
     <div class="table-wrapper">
       <table class="targets-table" id="nikto-table">
@@ -14003,17 +14003,21 @@ async function renderReportDetail(domain) {
     ${renderCollapsibleSection('overview', 'Overview', overviewBody, true)}
     ${renderCollapsibleSection('subdomains', subdomainsTitle, subdomainsBody, true)}
     ${endpoints.length > 0 ? renderCollapsibleSection('endpoints', endpointsTitle, endpointsBody, false) : ''}
-    ${renderCollapsibleSection('nuclei', nucleiTitle, nucleiContent, nucleiRows.length > 0)}
+    ${currentUserIsAdmin ? renderCollapsibleSection('nuclei', nucleiTitle, nucleiContent, nucleiRows.length > 0) : ''}
     ${renderCollapsibleSection('jsscan', jsScanTitle, jsScanBody, jsSecrets.length > 0)}
-    ${renderCollapsibleSection('nikto', niktoTitle, niktoContent, false)}
+    ${currentUserIsAdmin ? renderCollapsibleSection('nikto', niktoTitle, niktoContent, false) : ''}
     ${renderCollapsibleSection('commands', 'Command History', commandsBody, false)}
   `;
   makeSortable(detail.querySelector('#subdomains-table'));
-  makeSortable(detail.querySelector('#nuclei-table'));
-  makeSortable(detail.querySelector('#nikto-table'));
+  if (currentUserIsAdmin) {
+    makeSortable(detail.querySelector('#nuclei-table'));
+    makeSortable(detail.querySelector('#nikto-table'));
+  }
   initPagination(detail.querySelector('#subdomains-table'), detail.querySelector('#' + subPaginationId), DEFAULT_PAGE_SIZE);
-  initPagination(detail.querySelector('#nuclei-table'), detail.querySelector('#' + nucleiPaginationId), DEFAULT_PAGE_SIZE);
-  initPagination(detail.querySelector('#nikto-table'), detail.querySelector('#' + niktoPaginationId), DEFAULT_PAGE_SIZE);
+  if (currentUserIsAdmin) {
+    initPagination(detail.querySelector('#nuclei-table'), detail.querySelector('#' + nucleiPaginationId), DEFAULT_PAGE_SIZE);
+    initPagination(detail.querySelector('#nikto-table'), detail.querySelector('#' + niktoPaginationId), DEFAULT_PAGE_SIZE);
+  }
   if (endpoints.length > 0) {
     initPagination(detail.querySelector('#endpoints-table'), detail.querySelector('#endpoints-pagination'), DEFAULT_PAGE_SIZE);
     attachEndpointFilter(detail);
@@ -14062,8 +14066,10 @@ async function renderReportDetail(domain) {
     });
   }
   attachSubdomainFilters(detail);
-  attachSeverityFilter(detail.querySelector('[data-nuclei-filter]'), detail.querySelector('#nuclei-table'));
-  attachSeverityFilter(detail.querySelector('[data-nikto-filter]'), detail.querySelector('#nikto-table'));
+  if (currentUserIsAdmin) {
+    attachSeverityFilter(detail.querySelector('[data-nuclei-filter]'), detail.querySelector('#nuclei-table'));
+    attachSeverityFilter(detail.querySelector('[data-nikto-filter]'), detail.querySelector('#nikto-table'));
+  }
   
   // Wire up per-report subdomain export buttons
   const exportTxtBtn = detail.querySelector('#report-detail-export-txt');
