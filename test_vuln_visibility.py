@@ -124,3 +124,174 @@ def test_strip_helpers_tolerate_unexpected_shapes():
         "targets": None, "recent_rescans": "oops"}
     assert main.strip_state_payload_vulns({"recent_rescans": [None, "x"]}) == {
         "recent_rescans": [None, "x"]}
+
+
+# ---------------------------------------------------------------------------
+# HTTP handler tests: /api/state, /api/domain, /api/subdomain
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+from http.server import ThreadingHTTPServer  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+
+_DOMAIN = "vulnvis.example.com"
+_SUB = "admin.vulnvis.example.com"
+
+
+@pytest.fixture(scope="module")
+def http():
+    """Real server on an isolated data dir with one admin and one member session."""
+    tmpdir = Path(tempfile.mkdtemp(prefix="vuln-vis-test-"))
+    names = ("DATA_DIR", "DB_FILE", "STATE_FILE", "LOCK_FILE", "CONFIG_FILE",
+             "HISTORY_DIR", "SCREENSHOTS_DIR", "BACKUPS_DIR")
+    saved = {name: getattr(main, name) for name in names}
+    saved_conn = main.DB_CONN
+
+    main.DATA_DIR = tmpdir
+    main.DB_FILE = tmpdir / "recon.db"
+    main.STATE_FILE = tmpdir / "state.json"
+    main.LOCK_FILE = tmpdir / ".lock"
+    main.CONFIG_FILE = tmpdir / "config.json"
+    main.HISTORY_DIR = tmpdir / "history"
+    main.SCREENSHOTS_DIR = tmpdir / "screenshots"
+    main.BACKUPS_DIR = tmpdir / "backups"
+    main.DB_CONN = None
+
+    main.ensure_dirs()
+    main.ensure_database()
+    main.create_user("vv-admin", "vv-pass-admin", True)
+    main.create_user("vv-member", "vv-pass-member", False)
+
+    state = main.load_state()
+    main.add_subdomains_to_state(state, _DOMAIN, [_SUB], "test")
+    sub = main.ensure_target_state(state, _DOMAIN)["subdomains"][_SUB]
+    sub["httpx"] = {"url": "https://" + _SUB, "status_code": 200}
+    sub["nuclei"] = [{"template_id": "jenkins-panel", "severity": "high"}]
+    sub["nikto"] = [{"msg": "Directory indexing found"}]
+    main.save_state(state)
+    try:
+        main.invalidate_state_cache()
+    except Exception:
+        pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), main.CommandCenterHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    admin = main.create_session(main.authenticate_user("vv-admin", "vv-pass-admin"))
+    member = main.create_session(main.authenticate_user("vv-member", "vv-pass-member"))
+
+    def call(path, cookie, headers=None):
+        req = urllib.request.Request(base + path, method="GET")
+        req.add_header("Cookie", f"session_token={cookie}")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req) as resp:
+                status, raw, hdrs = resp.status, resp.read(), resp.headers
+        except urllib.error.HTTPError as exc:
+            status, raw, hdrs = exc.code, exc.read(), exc.headers
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError:
+            body = {}
+        return status, body, hdrs
+
+    yield type("Client", (), {"call": staticmethod(call), "admin": admin, "member": member})
+
+    server.shutdown()
+    try:
+        main.DB_CONN.close()
+    except Exception:
+        pass
+    for name, value in saved.items():
+        setattr(main, name, value)
+    main.DB_CONN = saved_conn
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _state_sub(body):
+    return body["targets"][_DOMAIN]["subdomains"][_SUB]
+
+
+def test_state_api_strips_vulns_for_member(http):
+    status, body, _ = http.call("/api/state?full=true", http.member)
+    assert status == 200
+    sub = _state_sub(body)
+    assert "nuclei" not in sub
+    assert "nikto" not in sub
+    assert sub["httpx"]["status_code"] == 200
+
+
+def test_state_api_keeps_vulns_for_admin(http):
+    status, body, _ = http.call("/api/state?full=true", http.admin)
+    assert status == 200
+    sub = _state_sub(body)
+    assert sub["nuclei"]
+    assert sub["nikto"]
+
+
+def test_state_api_paginated_strips_vulns_for_member(http):
+    status, body, _ = http.call("/api/state?full=true&page=1&per_page=50", http.member)
+    assert status == 200
+    sub = _state_sub(body)
+    assert "nuclei" not in sub
+    assert "nikto" not in sub
+    _, admin_body, _ = http.call("/api/state?full=true&page=1&per_page=50", http.admin)
+    assert _state_sub(admin_body)["nuclei"]
+
+
+def test_state_api_admin_unaffected_after_member_request(http):
+    http.call("/api/state?full=true", http.member)
+    _, body, _ = http.call("/api/state?full=true", http.admin)
+    sub = _state_sub(body)
+    assert sub["nuclei"]
+    assert sub["nikto"]
+
+
+def test_state_api_member_etag_differs_from_admin(http):
+    _, _, admin_hdrs = http.call("/api/state?full=true", http.admin)
+    _, _, member_hdrs = http.call("/api/state?full=true", http.member)
+    admin_etag = admin_hdrs["ETag"]
+    member_etag = member_hdrs["ETag"]
+    assert admin_etag and member_etag and admin_etag != member_etag
+
+    # A member presenting the admin ETag must get the stripped payload, not a 304.
+    status, body, _ = http.call("/api/state?full=true", http.member, {"If-None-Match": admin_etag})
+    assert status == 200
+    assert "nuclei" not in _state_sub(body)
+
+    # A member presenting their own ETag still gets a 304.
+    status, _, _ = http.call("/api/state?full=true", http.member, {"If-None-Match": member_etag})
+    assert status == 304
+
+    # An admin presenting the member ETag must not 304 either.
+    status, body, _ = http.call("/api/state?full=true", http.admin, {"If-None-Match": member_etag})
+    assert status == 200
+    assert _state_sub(body)["nuclei"]
+
+
+def test_domain_api_member_stripped_admin_full(http):
+    _, member, _ = http.call(f"/api/domain/{_DOMAIN}", http.member)
+    sub = member["data"]["subdomains"][_SUB]
+    assert "nuclei" not in sub and "nikto" not in sub
+    assert sub["httpx"]["status_code"] == 200
+
+    _, admin, _ = http.call(f"/api/domain/{_DOMAIN}", http.admin)
+    sub = admin["data"]["subdomains"][_SUB]
+    assert sub["nuclei"] and sub["nikto"]
+
+
+def test_subdomain_api_member_stripped_admin_full(http):
+    _, member, _ = http.call(f"/api/subdomain/{_DOMAIN}/{_SUB}", http.member)
+    assert "nuclei" not in member["data"] and "nikto" not in member["data"]
+    assert member["data"]["httpx"]["status_code"] == 200
+
+    _, admin, _ = http.call(f"/api/subdomain/{_DOMAIN}/{_SUB}", http.admin)
+    assert admin["data"]["nuclei"] and admin["data"]["nikto"]

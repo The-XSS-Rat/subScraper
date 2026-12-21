@@ -19985,6 +19985,8 @@ form.addEventListener('submit', async (e) => {
                 if not target:
                     self._send_json({"success": False, "message": "Domain not found"}, status=HTTPStatus.NOT_FOUND)
                     return
+                if not viewer_can_see_vulns(self._get_current_user()):
+                    target = strip_target_vulns(target)
                 self._send_json({
                     "success": True,
                     "domain": domain,
@@ -20006,6 +20008,8 @@ form.addEventListener('submit', async (e) => {
                     self._send_json({"success": False, "message": "Subdomain not found"}, status=HTTPStatus.NOT_FOUND)
                     return
                 sub_data = target["subdomains"][subdomain]
+                if not viewer_can_see_vulns(self._get_current_user()):
+                    sub_data = strip_subdomain_vulns(sub_data)
                 # Include domain-level endpoints that might be relevant to this subdomain
                 domain_endpoints = target.get("endpoints", [])
                 # Filter endpoints that contain this subdomain
@@ -20090,8 +20094,14 @@ form.addEventListener('submit', async (e) => {
                     per_page = None
             
             # Get cached payload with ETag (pagination not cached - would explode cache)
+            can_see_vulns = viewer_can_see_vulns(self._get_current_user())
             if per_page is None:
                 etag, payload = get_cached_state_payload(full=full)
+                if not can_see_vulns:
+                    # Members get a stripped copy (never strip the cached object) and a
+                    # viewer-specific ETag so they can't 304-match the admin payload.
+                    payload = strip_state_payload_vulns(payload)
+                    etag = etag + ":member"
                 
                 # Check If-None-Match header for conditional requests
                 client_etag = self.headers.get("If-None-Match")
@@ -20107,6 +20117,8 @@ form.addEventListener('submit', async (e) => {
                     payload = build_state_payload_paginated(page=page, per_page=per_page, full=True)
                 else:
                     payload = build_state_payload_paginated(page=page, per_page=per_page, full=False)
+                if not can_see_vulns:
+                    payload = strip_state_payload_vulns(payload)
                 etag = None
             
             # Return payload with ETag header (if not paginated)
