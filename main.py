@@ -3964,6 +3964,11 @@ def strip_state_payload_vulns(payload: Dict[str, Any]) -> Dict[str, Any]:
         for rescan in rescans:
             if isinstance(rescan, dict):
                 rescan.pop("nuclei_delta", None)
+    jobs = result.get("running_jobs")
+    if isinstance(jobs, list):
+        for job in jobs:
+            if isinstance(job, dict) and isinstance(job.get("logs"), list):
+                job["logs"] = strip_history_vulns(job["logs"])
     return result
 
 

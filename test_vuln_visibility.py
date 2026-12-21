@@ -181,6 +181,12 @@ def http():
                       ("httpx", "200 admin"), ("amass", "found admin")):
         main.append_domain_history(_DOMAIN, {"source": src, "text": text})
     main.flush_domain_history()
+    with main.JOB_LOCK:
+        main.RUNNING_JOBS[_DOMAIN] = {
+            "status": "running", "progress": 10, "steps": {},
+            "logs": [{"ts": "t", "source": s_, "text": s_ + " line"}
+                     for s_ in ("nuclei", "nikto", "nikto stderr", "httpx", "amass")],
+        }
     try:
         main.invalidate_state_cache()
     except Exception:
@@ -211,6 +217,8 @@ def http():
     yield type("Client", (), {"call": staticmethod(call), "admin": admin, "member": member})
 
     server.shutdown()
+    with main.JOB_LOCK:
+        main.RUNNING_JOBS.pop(_DOMAIN, None)
     try:
         main.DB_CONN.close()
     except Exception:
@@ -349,3 +357,24 @@ def test_history_commands_route_stripped_for_member(http):
     assert _sources(member["commands"]) == {"httpx"}
     _, admin, _ = http.call(f"/api/history/commands?domain={_DOMAIN}", http.admin)
     assert {"nuclei", "httpx"} <= _sources(admin["commands"])
+
+
+def test_state_api_job_logs_stripped_for_member_full_for_admin(http):
+    def logs(body):
+        jobs = [j for j in body["running_jobs"] if j["domain"] == _DOMAIN]
+        assert jobs
+        return {e["source"] for e in jobs[0]["logs"]}
+
+    _, member, _ = http.call("/api/state?full=true", http.member)
+    assert logs(member) == {"httpx", "amass"}
+    _, admin, _ = http.call("/api/state?full=true", http.admin)
+    assert logs(admin) == {"nuclei", "nikto", "nikto stderr", "httpx", "amass"}
+
+
+def test_strip_state_payload_strips_job_logs_without_mutating():
+    payload = {"running_jobs": [{"logs": [{"source": "nuclei", "text": "x"},
+                                          {"source": "httpx", "text": "y"}]},
+                                {"logs": None}, "junk"]}
+    out = main.strip_state_payload_vulns(payload)
+    assert out["running_jobs"][0]["logs"] == [{"source": "httpx", "text": "y"}]
+    assert len(payload["running_jobs"][0]["logs"]) == 2
