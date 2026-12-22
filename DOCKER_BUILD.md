@@ -77,6 +77,22 @@ docker buildx build --platform linux/arm/v7 \
 
 ## Running the Container
 
+### First Run: Create the Admin Account
+
+The app needs an admin account before it can run in the background. Without one the container stops with
+"No admin account exists". Run it once interactively and answer the prompts:
+
+```bash
+docker run --rm -it \
+  -p 8342:8342 \
+  -v $(pwd)/recon_data:/app/recon_data \
+  subscraper:latest
+```
+
+With Docker Compose: `docker compose run --rm --service-ports subscraper`
+
+Then stop it with `Ctrl+C` and start it normally. The account is kept in `recon_data`, so this is needed only once.
+
 ### Basic Run
 
 ```bash
@@ -232,7 +248,7 @@ services:
       - PYTHONUNBUFFERED=1
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8342/api/state"]
+      test: ["CMD", "curl", "-f", "http://localhost:8342/login"]
       interval: 30s
       timeout: 10s
       retries: 3
