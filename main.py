@@ -65,8 +65,6 @@ CONFIG_FILE = DATA_DIR / "config.json"
 HISTORY_DIR = DATA_DIR / "history"
 SCREENSHOTS_DIR = DATA_DIR / "screenshots"
 MONITORS_FILE = DATA_DIR / "monitors.json"
-RESCAN_CHANGES_FILE = DATA_DIR / "rescan_changes.json"
-MAX_RESCAN_CHANGES = 100
 BACKUPS_DIR = DATA_DIR / "backups"
 COMPLETED_JOBS_FILE = DATA_DIR / "completed_jobs.json"
 ACTIVE_JOBS_FILE = DATA_DIR / "active_jobs.json"
@@ -358,43 +356,6 @@ COMPLETED_JOBS: Dict[str, Dict[str, Any]] = {}  # Store completed job reports
 MAX_COMPLETED_JOBS_PER_DOMAIN = 10  # Keep last N completed jobs per domain
 MAX_COMPLETED_JOB_LOG_LINES = 50  # Log tail kept per finished job (full log is in the history table)
 JOB_LOCK = threading.Lock()
-
-
-def recon_is_idle() -> bool:
-    """True when nothing is queued and no job thread is alive."""
-    with JOB_LOCK:
-        return len(JOB_QUEUE) == 0 and count_active_jobs_locked() == 0
-
-
-class IdleCounter:
-    """Counts consecutive idle observations; any busy observation resets it."""
-
-    def __init__(self) -> None:
-        self.count = 0
-
-    def observe(self, idle: bool) -> int:
-        self.count = self.count + 1 if idle else 0
-        return self.count
-
-
-# Idle re-scan watcher (Reconvault). All default-off; wired from config.
-IDLE_RESCAN_ENABLED = False
-# Brain cadence enabled flag — independent of IDLE_RESCAN_ENABLED. The watcher
-# thread runs when EITHER is on; the tick gates each branch on its own flag.
-BRAIN_SUGGEST_ENABLED = False
-IDLE_WATCHER_LOCK = threading.Lock()
-IDLE_WATCHER_THREAD: Optional[threading.Thread] = None
-IDLE_WATCHER_DEFAULT_POLL_INTERVAL = 120  # seconds between decision ticks
-# domain -> before-snapshot; a re-scan in flight whose diff is reconciled by polling.
-PENDING_RESCANS: Dict[str, Dict[str, Any]] = {}
-
-# Brain cadence (Reconvault). The watcher stores the latest suggestion here for
-# the dashboard; LAST_BRAIN_CALL_TS tracks the previous attempt (success OR
-# failure) so the interval gate throttles calls and never retry-storms.
-LATEST_BRAIN_SUGGESTION: Optional[Dict[str, Any]] = None
-LAST_BRAIN_CALL_TS: Optional[float] = None
-_BRAIN_SUGGESTION_LOCK = threading.Lock()
-
 PIPELINE_STEPS = ["amass", "subfinder", "assetfinder", "findomain", "sublist3r", "crtsh", "github-subdomains", "dnsx", "httpx", "screenshots", "nuclei", "jsscan", "takeover", "cors", "nikto"]
 
 # Global rate limiter
@@ -1722,8 +1683,7 @@ def apply_concurrency_limits(cfg: Dict[str, Any]) -> None:
     global DYNAMIC_MODE_BASE_JOBS, DYNAMIC_MODE_MAX_JOBS, DYNAMIC_MODE_CPU_THRESHOLD, DYNAMIC_MODE_MEMORY_THRESHOLD
     global AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL, AUTO_BACKUP_MAX_COUNT
     global AUTO_CLEANUP_ENABLED, CLEANUP_SCAN_RESULTS_DAYS, CLEANUP_TEMP_FILES_HOURS, CLEANUP_INTERVAL
-    global IDLE_RESCAN_ENABLED, BRAIN_SUGGEST_ENABLED
-
+    
     # Apply dynamic mode settings
     try:
         DYNAMIC_MODE_ENABLED = bool(cfg.get("dynamic_mode_enabled", False))
@@ -1777,17 +1737,7 @@ def apply_concurrency_limits(cfg: Dict[str, Any]) -> None:
         start_cleanup_worker()
     else:
         stop_cleanup_worker()
-
-    # Start or stop the idle watcher based on config (both branches default-off).
-    # The brain branch is independent of re-scan, so the thread must run when
-    # EITHER flag is on and park only when BOTH are off.
-    IDLE_RESCAN_ENABLED = bool_from_value(cfg.get("idle_rescan_enabled", False))
-    BRAIN_SUGGEST_ENABLED = bool_from_value(cfg.get("brain_suggest_enabled", False))
-    if IDLE_RESCAN_ENABLED or BRAIN_SUGGEST_ENABLED:
-        start_idle_watcher_worker()
-    else:
-        stop_idle_watcher_worker()
-
+    
     try:
         MAX_RUNNING_JOBS = max(1, int(cfg.get("max_running_jobs", 1)))
     except (TypeError, ValueError):
@@ -1917,15 +1867,6 @@ def default_config() -> Dict[str, Any]:
         "cleanup_scan_results_days": 30,
         "cleanup_temp_files_hours": 24,
         "cleanup_interval": 3600,
-        # Idle re-scan watcher (Reconvault) — default-off.
-        "idle_rescan_enabled": False,
-        "idle_rescan_freshness_days": 7,
-        "idle_watcher_poll_interval": 120,
-        "idle_confirm_polls": 3,
-        "idle_rescan_max_per_hour": 2,
-        # Brain cadence (Reconvault) — default-off. Interval in seconds (6h).
-        "brain_suggest_enabled": False,
-        "brain_suggest_min_interval": 21600,
         "screenshots_per_page": 20,
         "setup_completed": False,
     }
@@ -2701,242 +2642,6 @@ def get_dynamic_mode_status() -> Dict[str, Any]:
             "memory_threshold": DYNAMIC_MODE_MEMORY_THRESHOLD,
             "worker_active": DYNAMIC_MODE_THREAD and DYNAMIC_MODE_THREAD.is_alive() if DYNAMIC_MODE_THREAD else False,
         }
-
-
-# ================== IDLE RE-SCAN WATCHER ==================
-
-
-class IdleWatcherContext:
-    """Injected dependencies for one idle_watcher_tick, so the decision cycle is
-    deterministically testable without real threads, timers, or config files."""
-
-    def __init__(self, config: Dict[str, Any], rate_limiter: "RescanRateLimiter",
-                 idle_counter: "IdleCounter") -> None:
-        self.config = config
-        self.rate_limiter = rate_limiter
-        self.idle_counter = idle_counter
-
-
-def idle_watcher_active_domains() -> set:
-    """Normalised (strip().lower()) domains that are running or queued — the
-    members we must never preempt and must never pick for a re-scan."""
-    with JOB_LOCK:
-        domains = set(RUNNING_JOBS.keys())
-        for entry in JOB_QUEUE:
-            dom = entry.get("domain") if isinstance(entry, dict) else entry
-            if dom:
-                domains.add(dom)
-    return {str(d).strip().lower() for d in domains if d}
-
-
-def idle_watcher_tick(ctx: "IdleWatcherContext") -> Optional[str]:
-    """One decision cycle. Returns the domain it re-scanned, or None.
-
-    Reconciles completed re-scans first, then — only when every gate holds —
-    starts a new one for the stalest target. Idle work must never preempt
-    member work, so a spare slot is mandatory and any member job resets the
-    idle streak (via IdleCounter)."""
-    now_dt = datetime.now(timezone.utc)
-
-    # 1. Reconcile: a pending re-scan no longer running/queued has finished, so
-    #    take its after-snapshot, record the diff, and drop it.
-    active = idle_watcher_active_domains()
-    for domain in list(PENDING_RESCANS):
-        if domain in active:
-            continue
-        before = PENDING_RESCANS.pop(domain, None)
-        if before is None:
-            continue
-        after = snapshot_target(domain)
-        record_rescan_change(domain, diff_snapshots(before, after), now_dt)
-
-    # 1.5 Brain cadence — an independent branch on its own slow interval. A tick
-    #     may ask the brain, re-scan, both, or neither; this never touches the
-    #     re-scan gating below.
-    _idle_watcher_brain_branch(ctx, now_dt)
-
-    # 2. Decide a new re-scan — every gate must hold.
-    cfg = ctx.config or {}
-    if not bool_from_value(cfg.get("idle_rescan_enabled", False)):
-        return None
-    # Never preempt member work: a re-scan may only use a spare slot.
-    if MAX_RUNNING_JOBS <= 1:
-        return None
-    try:
-        confirm_polls = max(1, int(cfg.get("idle_confirm_polls", 3)))
-    except (TypeError, ValueError):
-        confirm_polls = 3
-    # Observe every eligible poll: a member job seen mid-way resets the streak.
-    if ctx.idle_counter.observe(recon_is_idle()) < confirm_polls:
-        return None
-    # A re-scan is already in flight — let polling reconcile it before another.
-    if PENDING_RESCANS:
-        return None
-    try:
-        freshness_days = max(0, int(cfg.get("idle_rescan_freshness_days", 7)))
-    except (TypeError, ValueError):
-        freshness_days = 7
-    domain = pick_stalest_domain(max_completed_at_by_domain(), active, freshness_days, now_dt)
-    if not domain:
-        return None
-    # Consume a rate-limiter slot only now that a real re-scan will happen, so a
-    # poll that finds nothing stale never burns the hourly budget.
-    if not ctx.rate_limiter.allow(time.time()):
-        return None
-    # Capture the before-snapshot, then enqueue. If the enqueue fails (queue
-    # full, target row vanished), record nothing and refund the slot so a failed
-    # attempt neither leaves a spurious PENDING entry nor burns the hourly cap.
-    before = snapshot_target(domain)
-    ok, msg = force_rescan(domain)
-    if not ok:
-        log(f"idle re-scan: force_rescan({domain}) did not enqueue ({msg})")
-        ctx.rate_limiter.refund()
-        return None
-    PENDING_RESCANS[domain] = before
-    return domain
-
-
-def _idle_watcher_brain_branch(ctx: "IdleWatcherContext", now_dt: datetime) -> Optional[dict]:
-    """Ask the admin brain for a suggest-only next move, on a slow cadence.
-
-    Fires only when brain_suggest_enabled, the box is idle, and at least
-    brain_suggest_min_interval seconds have elapsed since the last attempt. The
-    attempt time is recorded regardless of success so a failed call still
-    respects the interval (no retry storm). The call itself (up to 35s) holds no
-    lock. Returns the stored suggestion, or None when it did not fire/store."""
-    global LAST_BRAIN_CALL_TS
-
-    cfg = ctx.config or {}
-    if not bool_from_value(cfg.get("brain_suggest_enabled", False)):
-        return None
-    if not recon_is_idle():
-        return None
-    try:
-        interval = max(0, int(cfg.get("brain_suggest_min_interval", 21600)))
-    except (TypeError, ValueError):
-        interval = 21600
-
-    now_ts = time.time()
-    if LAST_BRAIN_CALL_TS is not None and (now_ts - LAST_BRAIN_CALL_TS) < interval:
-        return None
-    # Record the attempt before calling, so a slow/failed call never re-fires early.
-    LAST_BRAIN_CALL_TS = now_ts
-
-    # Guard the whole body: a raising summary build (DB hiccup, bad row) must not
-    # propagate out of idle_watcher_tick and skip the re-scan decision this tick.
-    # brain_suggest_call itself already never raises.
-    try:
-        targets = [{"host": host, "completed_at": ts}
-                   for host, ts in max_completed_at_by_domain().items()]
-        suggestion = brain_suggest_call(build_brain_summary(targets, now_dt))
-        if suggestion is None:
-            return None
-        return store_brain_suggestion(suggestion, now_dt, targets)
-    except Exception as exc:
-        log(f"brain: branch failed ({type(exc).__name__})")
-        return None
-
-
-def store_brain_suggestion(suggestion: dict, when: datetime,
-                           targets: List[dict]) -> Dict[str, Any]:
-    """Persist the latest brain suggestion (text + timestamp + referenced
-    targets) for the dashboard. In-memory: the watcher and the dashboard server
-    share one process."""
-    global LATEST_BRAIN_SUGGESTION
-
-    hosts = [str(t.get("host") or t.get("domain") or "")
-             for t in (targets or []) if isinstance(t, dict)]
-    hosts = [h for h in hosts if h][:BRAIN_SUMMARY_MAX_TARGETS]
-    text = suggestion.get("suggestion") if isinstance(suggestion, dict) else None
-    stored = {
-        "suggestion": text,
-        "stored_at": when.isoformat(),
-        "targets": hosts,
-    }
-    with _BRAIN_SUGGESTION_LOCK:
-        LATEST_BRAIN_SUGGESTION = stored
-    return dict(stored)
-
-
-def latest_brain_suggestion() -> Optional[Dict[str, Any]]:
-    """The most recent stored brain suggestion, or None when none stored yet."""
-    with _BRAIN_SUGGESTION_LOCK:
-        return dict(LATEST_BRAIN_SUGGESTION) if LATEST_BRAIN_SUGGESTION is not None else None
-
-
-def idle_watcher_worker_loop() -> None:
-    """Background worker: poll, tick, sleep. Parks on the disabled flag, exactly
-    like dynamic_mode_worker_loop. One long-lived IdleCounter/RescanRateLimiter
-    survive across ticks so the idle streak and hourly cap persist."""
-    log("Idle watcher worker started.")
-    idle_counter = IdleCounter()
-    rate_limiter: Optional[RescanRateLimiter] = None
-    rate_cap: Optional[int] = None
-
-    while True:
-        # Self-exit when orphaned: stop/start swaps IDLE_WATCHER_THREAD, and a
-        # daemon loop never otherwise exits. Terminating as soon as we are no
-        # longer the registered thread guarantees only one loop ever ticks, so a
-        # disable->enable toggle can't leave two loops racing the rate limiter,
-        # LAST_BRAIN_CALL_TS, or PENDING_RESCANS.
-        if IDLE_WATCHER_THREAD is not threading.current_thread():
-            return
-
-        poll_interval = IDLE_WATCHER_DEFAULT_POLL_INTERVAL
-        try:
-            cfg = get_config()
-            try:
-                poll_interval = max(1, int(cfg.get("idle_watcher_poll_interval",
-                                                   IDLE_WATCHER_DEFAULT_POLL_INTERVAL)))
-            except (TypeError, ValueError):
-                poll_interval = IDLE_WATCHER_DEFAULT_POLL_INTERVAL
-
-            # Park only when BOTH branches are off. The tick gates the re-scan
-            # branch on idle_rescan_enabled itself, so running it with re-scan
-            # off is safe — that branch no-ops and only the brain branch acts.
-            if not IDLE_RESCAN_ENABLED and not BRAIN_SUGGEST_ENABLED:
-                time.sleep(poll_interval)
-                continue
-
-            try:
-                cap = max(0, int(cfg.get("idle_rescan_max_per_hour", 2)))
-            except (TypeError, ValueError):
-                cap = 2
-            if rate_limiter is None or cap != rate_cap:
-                rate_limiter = RescanRateLimiter(cap)
-                rate_cap = cap
-
-            idle_watcher_tick(IdleWatcherContext(cfg, rate_limiter, idle_counter))
-        except Exception as exc:
-            log(f"Error in idle watcher worker: {exc}")
-
-        time.sleep(poll_interval)
-
-
-def start_idle_watcher_worker() -> None:
-    """Start the idle watcher thread (idempotent)."""
-    global IDLE_WATCHER_THREAD
-
-    with IDLE_WATCHER_LOCK:
-        if IDLE_WATCHER_THREAD and IDLE_WATCHER_THREAD.is_alive():
-            return
-        thread = threading.Thread(target=idle_watcher_worker_loop, name="idle-watcher", daemon=True)
-        # Register before start() so the new loop sees itself as the live thread
-        # on its very first iteration and does not immediately self-exit.
-        IDLE_WATCHER_THREAD = thread
-        thread.start()
-
-    log("Idle watcher worker initialized.")
-
-
-def stop_idle_watcher_worker() -> None:
-    """Stop the idle watcher thread; it parks while both branch flags are off."""
-    global IDLE_WATCHER_THREAD
-
-    with IDLE_WATCHER_LOCK:
-        if IDLE_WATCHER_THREAD and IDLE_WATCHER_THREAD.is_alive():
-            IDLE_WATCHER_THREAD = None
-            log("Idle watcher worker stopped.")
 
 
 # ================== BACKUP & RESTORE SYSTEM ==================
@@ -4393,227 +4098,6 @@ def load_completed_jobs() -> Dict[str, Dict[str, Any]]:
             pass
     
     return jobs
-
-
-def max_completed_at_by_domain() -> Dict[str, str]:
-    """Latest completed_at (ISO string) per domain, from completed_jobs."""
-    db = get_db()
-    cursor = db.cursor()
-    cursor.execute("SELECT domain, MAX(completed_at) FROM completed_jobs GROUP BY domain")
-    return {row[0]: row[1] for row in cursor.fetchall() if row[0] and row[1]}
-
-
-def force_rescan(domain: str) -> Tuple[bool, str]:
-    """Reset every *_done flag on the target so the idempotent pipeline re-runs
-    all steps, persist, then enqueue a fresh scan. Dedup and the queue ceiling
-    are enforced by start_pipeline_job. Unknown targets are not enqueued."""
-    normalized = (domain or "").strip().lower()
-    if not normalized:
-        return False, "Domain is required."
-    state = load_state(normalized)
-    if normalized not in state.get("targets", {}):
-        return False, f"Unknown target {normalized}."
-    tgt = ensure_target_state(state, normalized)
-    flags = tgt["flags"]
-    for key in list(flags):
-        if key.endswith("_done"):
-            flags[key] = False
-    save_state(state)
-    skip_nikto = tgt.get("options", {}).get("skip_nikto")
-    if skip_nikto is None:
-        skip_nikto = bool(get_config().get("skip_nikto_by_default", False))
-    return start_pipeline_job(normalized, None, bool(skip_nikto), None)
-
-
-def snapshot_target(domain: str) -> Dict[str, Any]:
-    """Compact snapshot of a target's current results, for before/after diffing."""
-    target = (load_state((domain or "").strip().lower()).get("targets") or {}).get(
-        (domain or "").strip().lower()) or {}
-    subs: Dict[str, Dict[str, Any]] = {}
-    nuclei_count = 0
-    for name, info in (target.get("subdomains") or {}).items():
-        info = info if isinstance(info, dict) else {}
-        httpx = info.get("httpx") or {}
-        subs[name] = {"status_code": httpx.get("status_code"), "title": httpx.get("title")}
-        nuclei = info.get("nuclei")
-        nuclei_count += len(nuclei) if isinstance(nuclei, list) else 0
-    takeover = target.get("takeover")
-    cors = target.get("cors")
-    return {
-        "subdomains": subs,
-        "takeover": [f for f in ((takeover or {}).get("findings") or []) if isinstance(f, dict)]
-        if isinstance(takeover, dict) else [],
-        "nuclei_count": nuclei_count,
-        "cors": [f for f in ((cors or {}).get("findings") or []) if isinstance(f, dict)]
-        if isinstance(cors, dict) else [],
-    }
-
-
-def diff_snapshots(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
-    """Pure comparison of two snapshot_target() results."""
-    b_subs = before.get("subdomains") or {}
-    a_subs = after.get("subdomains") or {}
-    status_changes = []
-    for host in sorted(set(b_subs) & set(a_subs)):
-        old = (b_subs[host] or {}).get("status_code")
-        new = (a_subs[host] or {}).get("status_code")
-        if old != new:
-            status_changes.append({"host": host, "from": old, "to": new})
-    seen = {f.get("host") for f in before.get("takeover") or []}
-    return {
-        "subdomains_added": sorted(set(a_subs) - set(b_subs)),
-        "subdomains_removed": sorted(set(b_subs) - set(a_subs)),
-        "status_changes": status_changes,
-        "new_takeovers": [f for f in after.get("takeover") or [] if f.get("host") not in seen],
-        "nuclei_delta": int(after.get("nuclei_count") or 0) - int(before.get("nuclei_count") or 0),
-    }
-
-
-_RESCAN_CHANGES_LOCK = threading.Lock()
-
-
-def load_rescan_changes() -> List[Dict[str, Any]]:
-    try:
-        with open(RESCAN_CHANGES_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return []
-    return data if isinstance(data, list) else []
-
-
-def save_rescan_changes(changes: List[Dict[str, Any]]) -> None:
-    atomic_write_json(RESCAN_CHANGES_FILE, changes[-MAX_RESCAN_CHANGES:])
-
-
-def record_rescan_change(domain: str, change: Dict[str, Any], when: datetime) -> None:
-    """Append a re-scan diff to the store, keeping the most recent entries."""
-    with _RESCAN_CHANGES_LOCK:
-        changes = load_rescan_changes()
-        changes.append({"domain": domain, "change": change, "when": when.isoformat()})
-        save_rescan_changes(changes)
-
-
-def recent_rescan_changes(limit: int = 20) -> List[Dict[str, Any]]:
-    """Most recent first."""
-    return list(reversed(load_rescan_changes()))[:max(0, limit)]
-
-
-class RescanRateLimiter:
-    """Rolling one-hour cap on automatic re-scans."""
-
-    def __init__(self, max_per_hour: int) -> None:
-        self.max_per_hour = max_per_hour
-        self._stamps: List[float] = []
-
-    def allow(self, now: float) -> bool:
-        self._stamps = [t for t in self._stamps if now - t < 3600]
-        if len(self._stamps) >= self.max_per_hour:
-            return False
-        self._stamps.append(now)
-        return True
-
-    def refund(self) -> None:
-        """Give back the most recently consumed slot — e.g. the enqueue that
-        slot was taken for turned out to fail, so no re-scan actually happened."""
-        if self._stamps:
-            self._stamps.pop()
-
-
-BRAIN_SUMMARY_MAX_TARGETS = 25
-BRAIN_SUMMARY_MAX_STR = 120
-BRAIN_SUMMARY_MAX_FLAGS = 8
-BRAIN_CALL_TIMEOUT = 35
-
-
-def _brain_clip(value: Any, limit: int = BRAIN_SUMMARY_MAX_STR) -> str:
-    return str(value if value is not None else "")[:limit]
-
-
-def build_brain_summary(targets: List[dict], now: datetime) -> dict:
-    """Bounded brain input: hostnames, ages and flags only (no member PII).
-    A target may give age_days directly or a completed_at timestamp."""
-    out: List[Dict[str, Any]] = []
-    for t in list(targets or [])[:BRAIN_SUMMARY_MAX_TARGETS]:
-        if not isinstance(t, dict):
-            continue
-        host = _brain_clip(t.get("host") or t.get("domain"))
-        if not host:
-            continue
-        age = t.get("age_days")
-        if not isinstance(age, (int, float)) or isinstance(age, bool):
-            age = None
-            raw = t.get("completed_at")
-            if raw:
-                try:
-                    ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-                    if ts.tzinfo is None:
-                        ts = ts.replace(tzinfo=timezone.utc)
-                    age = max(0, (now - ts).days)
-                except (ValueError, TypeError):
-                    age = None
-        flags = [_brain_clip(f, 40) for f in (t.get("flags") or [])][:BRAIN_SUMMARY_MAX_FLAGS]
-        out.append({"host": host, "age_days": age, "flags": flags})
-    return {"targets": out}
-
-
-def brain_suggest_call(summary: dict) -> Optional[dict]:
-    """POST the summary to the admin brain. Returns the parsed response only
-    on HTTP 200 with ok:true; any failure is logged and yields None."""
-    try:
-        url = os.environ.get("RECON_BRAIN_URL") or str(get_config().get("recon_brain_url") or "")
-        token = os.environ.get("RECON_BRAIN_TOKEN", "")
-        if not url:
-            log("brain: RECON_BRAIN_URL not configured")
-            return None
-        req = Request(
-            url,
-            data=json.dumps(summary).encode("utf-8"),
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
-        )
-        with urlopen(req, timeout=BRAIN_CALL_TIMEOUT) as resp:
-            if resp.status != 200:
-                log(f"brain: unexpected HTTP {resp.status}")
-                return None
-            data = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(data, dict) or data.get("ok") is not True or "suggestion" not in data:
-            log("brain: response not ok")
-            return None
-        return data
-    except Exception as exc:  # URLError/HTTPError/timeout/JSON/anything: degrade silently
-        log(f"brain: call failed ({type(exc).__name__})")
-        return None
-
-
-def pick_stalest_domain(
-    latest_by_domain: Dict[str, Any],
-    active_domains: set,
-    freshness_days: int,
-    now: datetime,
-) -> Optional[str]:
-    """Pure: the domain with the oldest completion that is at least
-    freshness_days old, skipping active domains and unparseable timestamps."""
-    threshold = timedelta(days=freshness_days)
-    best_domain: Optional[str] = None
-    best_ts: Optional[datetime] = None
-    for domain, raw in latest_by_domain.items():
-        if domain in active_domains:
-            continue
-        try:
-            ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            age = now - ts
-        except (ValueError, TypeError):
-            continue
-        if age < threshold:
-            continue
-        if best_ts is None or ts < best_ts:
-            best_domain, best_ts = domain, ts
-    return best_domain
 
 
 def save_completed_jobs(job_keys: Optional[List[str]] = None) -> None:
@@ -9983,16 +9467,6 @@ button:hover { background:#1d4ed8; }
           <div id="overview-cors-findings"></div>
         </div>
         <div class="card" style="margin: 24px 0;">
-          <h3>Brain Suggestion</h3>
-          <p class="muted">The admin brain's most recent suggest-only next move. Advisory only; nothing runs automatically.</p>
-          <div id="overview-brain-suggestion"></div>
-        </div>
-        <div class="card" style="margin: 24px 0;">
-          <h3>Recent Auto Re-scans</h3>
-          <p class="muted">What the idle watcher found changed when it re-scanned the stalest targets.</p>
-          <div id="overview-recent-rescans"></div>
-        </div>
-        <div class="card" style="margin: 24px 0;">
           <h3>Recent Targets</h3>
           <p class="muted">Quick overview of all tracked domains</p>
           <div id="overview-targets-list"></div>
@@ -12255,56 +11729,6 @@ function initHowtoView() {
       }
     });
   }
-}
-
-function renderBrainSuggestion(suggestion) {
-  const container = document.getElementById('overview-brain-suggestion');
-  if (!container) return;
-  if (!suggestion || !suggestion.suggestion) {
-    container.innerHTML = '<div class="section-placeholder">No brain suggestion yet.</div>';
-    return;
-  }
-  const when = suggestion.stored_at ? escapeHtml(String(suggestion.stored_at)) : 'unknown';
-  const targets = Array.isArray(suggestion.targets) ? suggestion.targets : [];
-  const targetLabel = targets.length
-    ? targets.map((t) => escapeHtml(String(t))).join(', ')
-    : '<span class="muted">none</span>';
-  container.innerHTML =
-    '<p>' + escapeHtml(String(suggestion.suggestion)) + '</p>' +
-    '<p class="muted">Received: ' + when + '</p>' +
-    '<p class="muted">Targets considered: ' + targetLabel + '</p>';
-}
-
-function renderRecentRescans(rescans) {
-  const container = document.getElementById('overview-recent-rescans');
-  if (!container) return;
-  const entries = Array.isArray(rescans) ? rescans : [];
-  if (!entries.length) {
-    container.innerHTML = '<div class="section-placeholder">No automatic re-scans yet.</div>';
-    return;
-  }
-  const rows = entries.map((entry) => {
-    const change = (entry && entry.change) || {};
-    const added = Array.isArray(change.subdomains_added) ? change.subdomains_added.length : 0;
-    const removed = Array.isArray(change.subdomains_removed) ? change.subdomains_removed.length : 0;
-    const statusChanges = Array.isArray(change.status_changes) ? change.status_changes.length : 0;
-    const newTakeovers = Array.isArray(change.new_takeovers) ? change.new_takeovers.length : 0;
-    const nucleiDelta = Number(change.nuclei_delta || 0);
-    const when = entry && entry.when ? escapeHtml(String(entry.when)) : '';
-    return '<tr>' +
-      '<td>' + escapeHtml(String((entry && entry.domain) || '')) + '</td>' +
-      '<td>+' + added + ' / -' + removed + '</td>' +
-      '<td>' + statusChanges + '</td>' +
-      '<td>' + newTakeovers + '</td>' +
-      '<td>' + (nucleiDelta >= 0 ? '+' : '') + nucleiDelta + '</td>' +
-      '<td class="muted">' + when + '</td>' +
-      '</tr>';
-  }).join('');
-  container.innerHTML =
-    '<div class="table-wrapper"><table class="targets-table"><thead><tr>' +
-    '<th>Domain</th><th>Subdomains</th><th>Status changes</th>' +
-    '<th>New takeovers</th><th>Nuclei &Delta;</th><th>When</th>' +
-    '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
 function renderOverviewTargets(targets) {
@@ -15208,8 +14632,6 @@ async function fetchState() {
     renderJobs(data.running_jobs || []);
     renderQueue(data.queued_jobs || [], data.queued_total);
     renderOverviewTargets(data.targets || {});
-    renderBrainSuggestion(data.brain_suggestion);
-    renderRecentRescans(data.recent_rescans || []);
     renderJsFindingsOverview(data.targets || {});
     renderTakeoverOverview(data.targets || {});
     renderCorsOverview(data.targets || {});
@@ -17330,8 +16752,6 @@ def build_state_payload_summary() -> Dict[str, Any]:
         "tools": tool_info,
         "workers": snapshot_workers(),
         "monitors": list_monitors(),
-        "brain_suggestion": latest_brain_suggestion(),
-        "recent_rescans": recent_rescan_changes(),
     }
 
 
