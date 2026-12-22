@@ -1,5 +1,5 @@
 # Multi-platform Dockerfile for subScraper reconnaissance tool
-# Supports linux/amd64, linux/arm64, linux/arm/v7
+# Built and tested on linux/amd64 and linux/arm64; linux/arm/v7 is untested
 
 FROM python:3.11-slim AS base
 
