@@ -49,7 +49,7 @@ jobs:
         run: |
           docker volume create data
           docker run --rm -v data:/app/recon_data subscraper:ci python3 -c \
-            "import main, secrets; main.init_database(); ok, msg = main.create_user('ci', secrets.token_hex(16), True); assert ok, msg"
+            "import main, secrets; main.init_database(); ok, msg = main.create_user('ci-admin', secrets.token_hex(16), True); assert ok, msg"
           docker run -d --name app -v data:/app/recon_data subscraper:ci
           for i in $(seq 1 30); do
             s=$(docker inspect -f '{{.State.Health.Status}}' app); echo "$s"
