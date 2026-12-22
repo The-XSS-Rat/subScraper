@@ -1,12 +1,11 @@
 # Multi-platform Dockerfile for subScraper reconnaissance tool
-# Supports linux/amd64, linux/arm64, linux/arm/v7
+# Built and tested on linux/amd64 and linux/arm64; linux/arm/v7 is untested
 
-FROM --platform=$BUILDPLATFORM python:3.11-slim AS base
+FROM python:3.11-slim AS base
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1 \
-    DEBIAN_FRONTEND=noninteractive \
-    GO_VERSION=1.21.5
+    DEBIAN_FRONTEND=noninteractive
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
@@ -16,19 +15,22 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     libssl-dev \
     ca-certificates \
+    unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Go (required for many recon tools)
-ARG TARGETARCH
-RUN case ${TARGETARCH} in \
-        "amd64") GO_ARCH="amd64" ;; \
-        "arm64") GO_ARCH="arm64" ;; \
-        "arm") GO_ARCH="armv6l" ;; \
-        *) echo "Unsupported architecture: ${TARGETARCH}" && exit 1 ;; \
+# Install Go (required for many recon tools). The architecture comes from the image itself, so this works with and
+# without buildx. Take new versions and checksums from https://go.dev/dl/
+ARG GO_VERSION=1.27.5
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) GO_ARCH=amd64; GO_SHA=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+        arm64) GO_ARCH=arm64; GO_SHA=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
+        armhf) GO_ARCH=armv6l; GO_SHA=405cb7f96e3be002c3751cff0ee4ac18a64358e3bb7c4a33321e91efbaca8b66 ;; \
+        *) echo "Unsupported architecture: $(dpkg --print-architecture)" && exit 1 ;; \
     esac && \
-    wget -q https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz && \
-    tar -C /usr/local -xzf go${GO_VERSION}.linux-${GO_ARCH}.tar.gz && \
-    rm go${GO_VERSION}.linux-${GO_ARCH}.tar.gz
+    wget -q "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" -O /tmp/go.tar.gz && \
+    echo "${GO_SHA}  /tmp/go.tar.gz" | sha256sum -c - && \
+    tar -C /usr/local -xzf /tmp/go.tar.gz && \
+    rm /tmp/go.tar.gz
 
 ENV PATH="/usr/local/go/bin:${PATH}" \
     GOPATH="/root/go" \
@@ -53,24 +55,37 @@ RUN go install -v github.com/ffuf/ffuf/v2@latest
 # Install gowitness for screenshots
 RUN go install -v github.com/sensepost/gowitness@latest
 
-# Install findomain (binary release)
-RUN case ${TARGETARCH} in \
-        "amd64") FINDOMAIN_ARCH="x86_64" ;; \
-        "arm64") FINDOMAIN_ARCH="aarch64" ;; \
-        "arm") FINDOMAIN_ARCH="armv7" ;; \
-        *) FINDOMAIN_ARCH="x86_64" ;; \
+# Install findomain (binary release). Pinned, so a renamed file fails the build instead of silently skipping the tool.
+ARG FINDOMAIN_VERSION=11.0.0
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) ASSET=findomain-linux.zip ;; \
+        arm64) ASSET=findomain-aarch64.zip ;; \
+        armhf) ASSET=findomain-armv7.zip ;; \
+        *) exit 1 ;; \
     esac && \
-    wget -q "https://github.com/Findomain/Findomain/releases/latest/download/findomain-linux-${FINDOMAIN_ARCH}.zip" -O findomain.zip && \
-    unzip -q findomain.zip && \
-    chmod +x findomain && \
-    mv findomain /usr/local/bin/ && \
-    rm findomain.zip || echo "Findomain installation skipped for ${TARGETARCH}"
+    wget -q "https://github.com/Findomain/Findomain/releases/download/${FINDOMAIN_VERSION}/${ASSET}" -O /tmp/findomain.zip && \
+    unzip -q /tmp/findomain.zip -d /usr/local/bin && \
+    chmod +x /usr/local/bin/findomain && \
+    rm /tmp/findomain.zip && \
+    findomain --version
+
+# gowitness needs a browser for screenshots
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
+ENV CHROME_PATH=/usr/bin/chromium
 
 # Install Python-based tools
-RUN pip install --no-cache-dir sublist3r nikto-parser
+RUN pip install --no-cache-dir sublist3r
 
-# Install nikto (Perl-based)
-RUN apt-get update && apt-get install -y nikto && rm -rf /var/lib/apt/lists/*
+# Install nikto (Perl) from its release tag: Debian only ships an old version, in non-free
+ARG NIKTO_VERSION=2.6.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        perl libnet-ssleay-perl libjson-perl libxml-writer-perl \
+    && rm -rf /var/lib/apt/lists/* && \
+    git clone -q --depth 1 --branch "${NIKTO_VERSION}" https://github.com/sullo/nikto /opt/nikto && \
+    chmod +x /opt/nikto/program/nikto.pl && \
+    ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto && \
+    nikto -Version
 
 # Install nmap
 RUN apt-get update && apt-get install -y nmap && rm -rf /var/lib/apt/lists/*
@@ -109,7 +124,7 @@ EXPOSE 8342
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8342/api/state || exit 1
+    CMD curl -f http://localhost:8342/login || exit 1
 
 # Default command - launch web server
 CMD ["python3", "main.py", "--host", "0.0.0.0", "--port", "8342"]

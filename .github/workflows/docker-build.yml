@@ -1,0 +1,59 @@
+name: Docker build
+
+on:
+  pull_request:
+    paths: [Dockerfile, .dockerignore, docker-compose.yml, requirements.txt, .github/workflows/docker-build.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -t subscraper:ci .
+      - name: Every tool starts
+        run: |
+          docker run --rm -i subscraper:ci bash -s <<'EOF'
+          set -eu
+          uname -m
+          for t in httpx nuclei subfinder dnsx amass; do echo "== $t"; $t -version 2>&1 | tail -n 2; done
+          echo "== ffuf"; ffuf -V
+          echo "== gowitness"; gowitness version
+          echo "== findomain"; findomain --version
+          echo "== nmap"; nmap --version | sed -n 1p
+          echo "== nikto"; nikto -Version
+          echo "== chromium"; chromium --version
+          for t in assetfinder waybackurls gau github-subdomains sublist3r; do echo "== $t"; $t -h >/tmp/out 2>&1 || true; test -s /tmp/out; sed -n 1,2p /tmp/out; done
+          EOF
+      - name: gowitness takes a real screenshot
+        run: |
+          docker run --rm -i subscraper:ci bash -s <<'EOF'
+          set -eu
+          mkdir /tmp/s; echo '<h1>hello</h1>' > /tmp/s/index.html
+          python3 -m http.server 8000 -d /tmp/s >/dev/null 2>&1 &
+          sleep 2
+          gowitness scan single -u http://127.0.0.1:8000 -s /tmp/shots
+          ls -l /tmp/shots; test -n "$(ls -A /tmp/shots)"
+          EOF
+      - name: The container becomes healthy
+        run: |
+          docker volume create data
+          docker run --rm -v data:/app/recon_data subscraper:ci python3 -c \
+            "import main, secrets; main.init_database(); ok, msg = main.create_user('ci', secrets.token_hex(16), True); assert ok, msg"
+          docker run -d --name app -v data:/app/recon_data subscraper:ci
+          for i in $(seq 1 30); do
+            s=$(docker inspect -f '{{.State.Health.Status}}' app); echo "$s"
+            [ "$s" = healthy ] && exit 0
+            sleep 5
+          done
+          docker logs --tail 50 app; exit 1

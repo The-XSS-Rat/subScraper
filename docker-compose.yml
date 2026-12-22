@@ -18,7 +18,7 @@ services:
       - PYTHONUNBUFFERED=1
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8342/api/state"]
+      test: ["CMD", "curl", "-f", "http://localhost:8342/login"]
       interval: 30s
       timeout: 10s
       retries: 3
